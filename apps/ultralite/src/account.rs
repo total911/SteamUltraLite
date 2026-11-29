@@ -41,7 +41,7 @@ enum Event {
     Guard(auth::Guard),
     GuardRejected,
     Loading,
-    Library(Vec<Game>, mpsc::UnboundedSender<Command>, u64),
+    Library(Vec<Game>, mpsc::UnboundedSender<Command>, u64, String),
     Installed(u32, Result<(), String>),
     CloudReport(model::CloudReport),
     Finished(SessionResult),
@@ -72,8 +72,9 @@ pub struct Account {
     guard_code: String,
     guard_error: bool,
     code_sender: Option<mpsc::UnboundedSender<String>>,
-    saved_ids: Vec<u64>,
+    saved_accounts: Vec<(u64, String)>,
     active_id: Option<u64>,
+    active_name: Option<String>,
     next: Option<Mode>,
     worker: Option<(Receiver<Event>, Option<oneshot::Sender<bool>>)>,
     commands: Option<mpsc::UnboundedSender<Command>>,
@@ -88,7 +89,7 @@ pub struct Account {
 
 impl Default for Account {
     fn default() -> Self {
-        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_ids: saved_ids(), active_id: None, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
+        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
     }
 }
 
@@ -210,6 +211,7 @@ impl Account {
                     changed = true;
                     self.games.clear();
                     self.active_id = None;
+                    self.active_name = None;
                     self.code_sender = None;
                     self.guard_code.zeroize();
                     self.commands = None;
@@ -218,7 +220,7 @@ impl Account {
                     self.cloud_id = None;
                     self.cloud_report = None;
                     self.worker = None;
-                    self.saved_ids = saved_ids();
+                    self.saved_accounts = saved_accounts();
                     self.state = match result {
                         Ok(()) => State::SignedOut,
                         Err(error) => State::Failed(error),
@@ -248,12 +250,13 @@ impl Account {
                     self.cloud_id = None;
                     self.cloud_report = Some(report);
                 }
-                Event::Library(games, commands, steam_id) => {
+                Event::Library(games, commands, steam_id, name) => {
                     self.code_sender = None;
                     self.commands = Some(commands);
                     self.games = games;
                     self.active_id = Some(steam_id);
-                    self.saved_ids = saved_ids();
+                    self.active_name = Some(name);
+                    self.saved_accounts = saved_accounts();
                     self.state = State::SignedIn;
                     changed = true;
                 }
@@ -272,8 +275,8 @@ impl Account {
                     if ui.button(text("Войти по QR", "Sign in with QR")).clicked() {
                         next = Some(Mode::Qr { remember: self.remember });
                     }
-                    for id in &self.saved_ids {
-                        if ui.button(format!("SteamID {id}")).clicked() {
+                    for (id, name) in &self.saved_accounts {
+                        if ui.button(name).clicked() {
                             next = Some(Mode::Saved(*id));
                         }
                     }
@@ -347,8 +350,8 @@ impl Account {
                 if ui.button(text("Отмена", "Cancel")).clicked() { self.stop(false); }
             }
             State::SignedIn => {
-                if let Some(id) = self.active_id {
-                    ui.label(format!("SteamID {id}"));
+                if let Some(name) = &self.active_name {
+                    ui.label(name);
                 }
                 let idle = !self.installing() && !self.cloud_running();
                 ui.horizontal_wrapped(|ui| {
@@ -358,9 +361,9 @@ impl Account {
                     if ui.add_enabled(idle, egui::Button::new(text("Другой вход", "Other sign-in"))).clicked() {
                         disconnect = true;
                     }
-                    for id in self.saved_ids.iter().copied().filter(|id| Some(*id) != self.active_id) {
-                        if ui.add_enabled(idle, egui::Button::new(format!("SteamID {id}"))).clicked() {
-                            next = Some(Mode::Saved(id));
+                    for (id, name) in self.saved_accounts.iter().filter(|(id, _)| Some(*id) != self.active_id) {
+                        if ui.add_enabled(idle, egui::Button::new(name)).clicked() {
+                            next = Some(Mode::Saved(*id));
                         }
                     }
                 });
@@ -422,7 +425,7 @@ async fn run(
     }
     let owned: HashSet<u32> = games.iter().map(|game| game.id).collect();
     let (commands, mut requests) = mpsc::unbounded_channel();
-    emit(updates, ctx, Event::Library(games, commands, account.steam_id));
+    emit(updates, ctx, Event::Library(games, commands, account.steam_id, account.name.clone()));
     let outcome = loop {
         tokio::select! {
             forget = &mut cancel => break forget.unwrap_or(false),
@@ -539,6 +542,13 @@ fn saved_ids() -> Vec<u64> {
         ids.push(account.steam_id);
     }
     ids
+}
+
+fn saved_accounts() -> Vec<(u64, String)> {
+    saved_ids().into_iter().map(|id| {
+        let name = load(id).ok().map(|account| account.name).unwrap_or_else(|| format!("SteamID {id}"));
+        (id, name)
+    }).collect()
 }
 
 fn write_ids(ids: &[u64]) -> SessionResult {
@@ -824,13 +834,15 @@ mod tests {
         assert!(account.poll(&ctx));
         assert!(account.games().is_empty());
         assert!(account.active_id.is_none());
+        assert!(account.active_name.is_none());
 
         let (events, receiver) = channel();
         let (commands, _requests) = mpsc::unbounded_channel();
         account.worker = Some((receiver, None));
-        events.send(Event::Library(vec![Game::new(20, "Second account")], commands, 76561197960265730)).unwrap();
+        events.send(Event::Library(vec![Game::new(20, "Second account")], commands, 76561197960265730, "second_login".into())).unwrap();
         assert!(account.poll(&ctx));
         assert_eq!(account.games().iter().map(|game| game.id).collect::<Vec<_>>(), [20]);
         assert_eq!(account.active_id, Some(76561197960265730));
+        assert_eq!(account.active_name.as_deref(), Some("second_login"));
     }
 }
