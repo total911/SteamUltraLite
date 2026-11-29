@@ -5,6 +5,7 @@ mod catalog;
 mod library;
 mod install;
 mod launch;
+mod art;
 // ponytail: cloud lives in this package to exclude the old client; extract a shared crate if both copies need maintenance.
 mod cloud;
 mod store;
@@ -17,7 +18,7 @@ mod pics {
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use eframe::egui::{self, CentralPanel, ScrollArea, TextEdit};
+use eframe::egui::{self, CentralPanel, ColorImage, ScrollArea, TextEdit, TextureHandle};
 
 use library::Game;
 
@@ -53,6 +54,9 @@ struct App {
     pending_remove: Option<u32>,
     pending_cloud_sync: Option<u32>,
     remove_task: Option<Receiver<Result<(), String>>>,
+    art_loaded: Option<u32>,
+    art_texture: Option<TextureHandle>,
+    art_task: Option<(u32, Receiver<Option<ColorImage>>)>,
 }
 
 impl App {
@@ -74,6 +78,9 @@ impl App {
             pending_remove: None,
             pending_cloud_sync: None,
             remove_task: None,
+            art_loaded: None,
+            art_texture: None,
+            art_task: None,
         };
         if !app.roots.is_empty() {
             app.scan(ctx);
@@ -167,6 +174,40 @@ impl App {
         Some(game)
     }
 
+    fn receive_art(&mut self, ctx: &egui::Context) {
+        let Some((id, receiver)) = self.art_task.take() else { return };
+        match receiver.try_recv() {
+            Ok(image) => {
+                if self.selected == Some(id) {
+                    self.art_loaded = Some(id);
+                    self.art_texture = image.map(|image| ctx.load_texture(format!("capsule-{id}"), image, egui::TextureOptions::LINEAR));
+                }
+            }
+            Err(TryRecvError::Empty) => self.art_task = Some((id, receiver)),
+            Err(TryRecvError::Disconnected) => self.art_loaded = Some(id),
+        }
+    }
+
+    fn art_ui(&mut self, ui: &mut egui::Ui, id: u32) {
+        if self.art_loaded != Some(id) {
+            self.art_texture = None;
+            if self.art_task.is_none() {
+                let (sender, receiver) = channel();
+                let repaint = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(art::capsule(id));
+                    repaint.request_repaint();
+                });
+                self.art_task = Some((id, receiver));
+            }
+        }
+        if let Some(texture) = &self.art_texture {
+            let [width, height] = texture.size();
+            let scale = (240.0 / height as f32).min(160.0 / width as f32);
+            ui.add(egui::Image::new((texture.id(), egui::vec2(width as f32 * scale, height as f32 * scale))));
+        }
+    }
+
     fn add_folder(&mut self, ctx: &egui::Context) {
         let Some(mut path) = rfd::FileDialog::new().pick_folder() else { return };
         if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("steamapps")) {
@@ -218,6 +259,7 @@ impl App {
         let russian = self.russian;
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
         let unknown = text("Нет данных", "Unknown");
+        self.art_ui(ui, game.id);
         ui.heading(&game.name);
         ui.separator();
         ui.label(format!("{}: {}", text("Разработчик", "Developer"), game.developer.as_deref().unwrap_or(unknown)));
@@ -360,6 +402,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive_scan();
         self.receive_remove(ui.ctx());
+        self.receive_art(ui.ctx());
         if self.account.poll(ui.ctx()) {
             self.set_view(if self.account.is_signed_in() { View::Library } else { View::Installed });
         }

@@ -9,8 +9,9 @@ use eframe::egui::{self, Color32, ColorImage, TextureHandle};
 use net::{Connection, Packet, emsg, eresult};
 use proto::*;
 use tokio::sync::{mpsc, oneshot};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{catalog, cloud, download, install, library::Game};
+use crate::{catalog, cloud, download, install, library::Game, store};
 
 const SERVICE: &str = "dev.SteamUltraLite";
 const DEVICE: &str = "SteamUltraLite";
@@ -18,8 +19,17 @@ const PROTOCOL_VERSION: u32 = 65580;
 const OS_TYPE_WIN11: u32 = 20;
 const DEADLINE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
-enum Mode { Qr { remember: bool }, Saved }
+enum Mode {
+    Qr { remember: bool },
+    Saved(u64),
+    Password { name: String, password: Zeroizing<String>, remember: bool },
+}
+
+impl Mode {
+    fn remembers(&self) -> bool {
+        matches!(self, Self::Saved(_) | Self::Qr { remember: true } | Self::Password { remember: true, .. })
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Failure { Connect, Confirm, Logon, Library, Credentials, Disconnected }
@@ -28,8 +38,10 @@ type SessionResult<T = ()> = Result<T, Failure>;
 
 enum Event {
     Qr(ColorImage),
+    Guard(auth::Guard),
+    GuardRejected,
     Loading,
-    Library(Vec<Game>, mpsc::UnboundedSender<Command>),
+    Library(Vec<Game>, mpsc::UnboundedSender<Command>, u64),
     Installed(u32, Result<(), String>),
     CloudReport(model::CloudReport),
     Finished(SessionResult),
@@ -44,6 +56,7 @@ enum State {
     SignedOut,
     Connecting,
     Qr(TextureHandle),
+    Guard(auth::Guard),
     Loading,
     SignedIn,
     Closing,
@@ -54,6 +67,14 @@ pub struct Account {
     games: Vec<Game>,
     state: State,
     remember: bool,
+    login_name: String,
+    login_password: String,
+    guard_code: String,
+    guard_error: bool,
+    code_sender: Option<mpsc::UnboundedSender<String>>,
+    saved_ids: Vec<u64>,
+    active_id: Option<u64>,
+    next: Option<Mode>,
     worker: Option<(Receiver<Event>, Option<oneshot::Sender<bool>>)>,
     commands: Option<mpsc::UnboundedSender<Command>>,
     progress: Option<Arc<depot::Progress>>,
@@ -67,25 +88,30 @@ pub struct Account {
 
 impl Default for Account {
     fn default() -> Self {
-        Self { games: Vec::new(), state: State::SignedOut, remember: false, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
+        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_ids: saved_ids(), active_id: None, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
     }
 }
 
 impl Account {
     fn start(&mut self, mode: Mode, ctx: &egui::Context) {
+        self.login_password.zeroize();
         let (updates, receiver) = channel();
         let (stop, cancelled) = oneshot::channel();
+        let (code_sender, codes) = mpsc::unbounded_channel();
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             let status = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| Failure::Connect)
-                .and_then(|runtime| runtime.block_on(run(mode, cancelled, &updates, &repaint)));
+                .and_then(|runtime| runtime.block_on(run(mode, codes, cancelled, &updates, &repaint)));
             emit(&updates, &repaint, Event::Finished(status));
         });
 
         self.worker = Some((receiver, Some(stop)));
+        self.code_sender = Some(code_sender);
+        self.guard_code.zeroize();
+        self.guard_error = false;
         self.state = State::Connecting;
     }
 
@@ -183,20 +209,29 @@ impl Account {
                 Event::Finished(result) => {
                     changed = true;
                     self.games.clear();
+                    self.active_id = None;
+                    self.code_sender = None;
+                    self.guard_code.zeroize();
                     self.commands = None;
                     self.progress = None;
                     self.install_id = None;
                     self.cloud_id = None;
                     self.cloud_report = None;
                     self.worker = None;
+                    self.saved_ids = saved_ids();
                     self.state = match result {
                         Ok(()) => State::SignedOut,
                         Err(error) => State::Failed(error),
                     };
+                    if let Some(mode) = self.next.take() {
+                        self.start(mode, ctx);
+                    }
                     return changed;
                 }
                 _ if matches!(self.state, State::Closing) => {}
                 Event::Qr(image) => self.state = State::Qr(ctx.load_texture("Steam Guard", image, egui::TextureOptions::NEAREST)),
+                Event::Guard(guard) => self.state = State::Guard(guard),
+                Event::GuardRejected => self.guard_error = true,
                 Event::Loading => self.state = State::Loading,
                 Event::Installed(id, result) => {
                     self.progress = None;
@@ -213,9 +248,12 @@ impl Account {
                     self.cloud_id = None;
                     self.cloud_report = Some(report);
                 }
-                Event::Library(games, commands) => {
+                Event::Library(games, commands, steam_id) => {
+                    self.code_sender = None;
                     self.commands = Some(commands);
                     self.games = games;
+                    self.active_id = Some(steam_id);
+                    self.saved_ids = saved_ids();
                     self.state = State::SignedIn;
                     changed = true;
                 }
@@ -225,21 +263,39 @@ impl Account {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, russian: bool) {
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
+        let mut next = None;
+        let mut sign_out = false;
+        let mut disconnect = false;
         match &self.state {
             State::SignedOut | State::Failed(_) => {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(text("Войти по QR", "Sign in with QR")).clicked() {
-                        self.start(Mode::Qr { remember: self.remember }, ui.ctx());
+                        next = Some(Mode::Qr { remember: self.remember });
                     }
-                    if ui.button(text("Сохранённый вход", "Use saved sign-in")).clicked() {
-                        self.start(Mode::Saved, ui.ctx());
+                    for id in &self.saved_ids {
+                        if ui.button(format!("SteamID {id}")).clicked() {
+                            next = Some(Mode::Saved(*id));
+                        }
                     }
                     ui.checkbox(&mut self.remember, text("Запомнить вход", "Remember sign-in"));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.login_name).hint_text(text("Логин Steam", "Steam login")).desired_width(160.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true).hint_text(text("Пароль", "Password")).desired_width(160.0));
+                    let valid = !self.login_name.trim().is_empty() && !self.login_password.is_empty()
+                        && self.login_name.len() <= 128 && self.login_password.len() <= 1024;
+                    if ui.add_enabled(valid, egui::Button::new(text("Войти по паролю", "Sign in with password"))).clicked() {
+                        next = Some(Mode::Password {
+                            name: self.login_name.trim().to_owned(),
+                            password: Zeroizing::new(std::mem::take(&mut self.login_password)),
+                            remember: self.remember,
+                        });
+                    }
                 });
                 if let State::Failed(error) = self.state {
                     ui.label(match error {
                         Failure::Connect => text("Не удалось подключиться к Steam", "Could not connect to Steam"),
-                        Failure::Confirm => text("QR-код истёк или не принят Steam", "The QR code expired or Steam refused it"),
+                        Failure::Confirm => text("Steam Guard не подтвердил вход", "Steam Guard did not confirm sign-in"),
                         Failure::Logon => text("Steam отклонил вход", "Steam rejected the sign-in"),
                         Failure::Library => text("Не удалось получить библиотеку Steam", "Could not load your Steam library"),
                         Failure::Credentials => text("Сохранённый вход недоступен", "The saved sign-in is unavailable"),
@@ -267,12 +323,62 @@ impl Account {
                     self.stop(false);
                 }
             }
+            State::Guard(guard) => {
+                match guard {
+                    auth::Guard::DeviceCode => { ui.label(text("Введи код Steam Guard или подтверди вход в приложении", "Enter a Steam Guard code or approve in the app")); }
+                    auth::Guard::EmailCode { hint } => { ui.label(format!("{} {hint}", text("Код отправлен на почту:", "Email code sent to:"))); }
+                    auth::Guard::DeviceConfirmation => { ui.label(text("Подтверди вход в Steam Mobile", "Approve sign-in in Steam Mobile")); }
+                    auth::Guard::EmailConfirmation => { ui.label(text("Подтверди вход по ссылке из письма", "Approve sign-in from the email link")); }
+                    auth::Guard::None => {}
+                }
+                if guard.needs_code() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.guard_code).hint_text(text("Код Steam Guard", "Steam Guard code")).desired_width(160.0));
+                        let valid = !self.guard_code.trim().is_empty() && self.guard_code.len() <= 32;
+                        if ui.add_enabled(valid, egui::Button::new(text("Отправить код", "Submit code"))).clicked() {
+                            if let Some(sender) = &self.code_sender {
+                                let _ = sender.send(std::mem::take(&mut self.guard_code));
+                                self.guard_error = false;
+                            }
+                        }
+                    });
+                }
+                if self.guard_error { ui.label(text("Код не принят Steam", "Steam rejected the code")); }
+                if ui.button(text("Отмена", "Cancel")).clicked() { self.stop(false); }
+            }
             State::SignedIn => {
+                if let Some(id) = self.active_id {
+                    ui.label(format!("SteamID {id}"));
+                }
+                let idle = !self.installing() && !self.cloud_running();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(idle, egui::Button::new(text("Добавить аккаунт", "Add account"))).clicked() {
+                        next = Some(Mode::Qr { remember: true });
+                    }
+                    if ui.add_enabled(idle, egui::Button::new(text("Другой вход", "Other sign-in"))).clicked() {
+                        disconnect = true;
+                    }
+                    for id in self.saved_ids.iter().copied().filter(|id| Some(*id) != self.active_id) {
+                        if ui.add_enabled(idle, egui::Button::new(format!("SteamID {id}"))).clicked() {
+                            next = Some(Mode::Saved(id));
+                        }
+                    }
+                });
                 if ui.button(text("Выйти из аккаунта", "Sign out")).clicked() {
-                    self.stop(true);
+                    sign_out = true;
                 }
             }
             State::Closing => { ui.label(text("Закрытие сессии…", "Closing session…")); }
+        }
+        if sign_out { self.stop(true); }
+        if disconnect { self.stop(false); }
+        if let Some(mode) = next {
+            if self.is_signed_in() {
+                self.next = Some(mode);
+                self.stop(false);
+            } else {
+                self.start(mode, ui.ctx());
+            }
         }
     }
 }
@@ -284,12 +390,14 @@ fn emit(updates: &Sender<Event>, ctx: &egui::Context, event: Event) {
 
 async fn run(
     mode: Mode,
+    mut codes: mpsc::UnboundedReceiver<String>,
     mut cancel: oneshot::Receiver<bool>,
     updates: &Sender<Event>,
     ctx: &egui::Context,
 ) -> SessionResult {
+    let save_new = matches!(&mode, Mode::Qr { remember: true } | Mode::Password { remember: true, .. });
     let (conn, mut events, account, heartbeat, cell_id) = tokio::select! {
-        result = authorize(mode, updates, ctx) => result?,
+        result = authorize(mode, &mut codes, updates, ctx) => result?,
         _ = &mut cancel => return Ok(()),
     };
     let maintain = conn.clone();
@@ -309,12 +417,12 @@ async fn run(
         }
         _ = &mut cancel => return Ok(()),
     };
-    if matches!(mode, Mode::Qr { remember: true }) {
+    if save_new {
         save(&account)?;
     }
     let owned: HashSet<u32> = games.iter().map(|game| game.id).collect();
     let (commands, mut requests) = mpsc::unbounded_channel();
-    emit(updates, ctx, Event::Library(games, commands));
+    emit(updates, ctx, Event::Library(games, commands, account.steam_id));
     let outcome = loop {
         tokio::select! {
             forget = &mut cancel => break forget.unwrap_or(false),
@@ -330,7 +438,7 @@ async fn run(
                             remove_saved = &mut cancel => {
                                 progress.stop.store(true, Ordering::Relaxed);
                                 let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff::default());
-                                return if remove_saved.unwrap_or(false) { forget() } else { Ok(()) };
+                                return if remove_saved.unwrap_or(false) { forget(account.steam_id) } else { Ok(()) };
                             }
                         };
                         downloaded
@@ -355,7 +463,7 @@ async fn run(
                         _ = wait_event(&mut events, emsg::CLIENT_LOGGED_OFF) => return Err(Failure::Disconnected),
                         remove_saved = &mut cancel => {
                             let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff::default());
-                            return if remove_saved.unwrap_or(false) { forget() } else { Ok(()) };
+                            return if remove_saved.unwrap_or(false) { forget(account.steam_id) } else { Ok(()) };
                         },
                     }
                 } else {
@@ -370,7 +478,7 @@ async fn run(
     let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff::default());
     let _ = tokio::time::timeout(Duration::from_secs(2), wait_event(&mut events, emsg::CLIENT_LOGGED_OFF)).await;
     if outcome {
-        forget()?;
+        forget(account.steam_id)?;
     }
     Ok(())
 }
@@ -388,43 +496,114 @@ impl SavedAccount {
     }
 }
 
-fn credential() -> SessionResult<keyring::Entry> {
+fn legacy_credential() -> SessionResult<keyring::Entry> {
     keyring::Entry::new(SERVICE, "steam-refresh-session").map_err(|_| Failure::Credentials)
 }
 
-fn load() -> SessionResult<SavedAccount> {
-    let value = credential()?.get_password().map_err(|_| Failure::Credentials)?;
-    serde_json::from_str(&value).map_err(|_| Failure::Credentials)
+fn credential(id: u64) -> SessionResult<keyring::Entry> {
+    keyring::Entry::new(SERVICE, &credential_name(id)).map_err(|_| Failure::Credentials)
 }
 
-fn save(account: &SavedAccount) -> SessionResult {
-    let value = serde_json::to_string(account).map_err(|_| Failure::Credentials)?;
-    credential()?.set_password(&value).map_err(|_| Failure::Credentials)
+fn credential_name(id: u64) -> String {
+    format!("steam-refresh-{id}")
 }
 
-fn forget() -> SessionResult {
-    match credential()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+fn legacy_account() -> SessionResult<Option<SavedAccount>> {
+    match legacy_credential()?.get_password() {
+        Ok(value) => serde_json::from_str::<SavedAccount>(&value).map(Some).map_err(|_| Failure::Credentials),
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err(Failure::Credentials),
     }
 }
 
+fn index_path() -> PathBuf {
+    store::config_dir().join("accounts.json")
+}
+
+fn parse_ids(bytes: &[u8]) -> Vec<u64> {
+    if bytes.len() > 4096 { return Vec::new(); }
+    let Ok(ids) = serde_json::from_slice::<Vec<u64>>(bytes) else { return Vec::new() };
+    let mut unique = Vec::new();
+    for id in ids.into_iter().filter(|id| *id != 0) {
+        if !unique.contains(&id) { unique.push(id); }
+    }
+    unique
+}
+
+fn saved_ids() -> Vec<u64> {
+    let mut ids = std::fs::read(index_path()).map_or_else(|_| Vec::new(), |bytes| parse_ids(&bytes));
+    if let Ok(Some(account)) = legacy_account()
+        && account.valid()
+        && !ids.contains(&account.steam_id)
+    {
+        ids.push(account.steam_id);
+    }
+    ids
+}
+
+fn write_ids(ids: &[u64]) -> SessionResult {
+    let bytes = serde_json::to_vec(ids).map_err(|_| Failure::Credentials)?;
+    store::write_private(&index_path(), &bytes).map_err(|_| Failure::Credentials)
+}
+
+fn load(id: u64) -> SessionResult<SavedAccount> {
+    let value = match credential(id)?.get_password() {
+        Ok(value) => value,
+        Err(keyring::Error::NoEntry) => {
+            let legacy = legacy_account()?.ok_or(Failure::Credentials)?;
+            if legacy.steam_id == id && legacy.valid() { return Ok(legacy); }
+            return Err(Failure::Credentials);
+        }
+        Err(_) => return Err(Failure::Credentials),
+    };
+    parse_account(id, &value)
+}
+
+fn parse_account(id: u64, value: &str) -> SessionResult<SavedAccount> {
+    let account: SavedAccount = serde_json::from_str(value).map_err(|_| Failure::Credentials)?;
+    if account.steam_id != id || !account.valid() { return Err(Failure::Credentials); }
+    Ok(account)
+}
+
+fn save(account: &SavedAccount) -> SessionResult {
+    let value = serde_json::to_string(account).map_err(|_| Failure::Credentials)?;
+    credential(account.steam_id)?.set_password(&value).map_err(|_| Failure::Credentials)?;
+    let mut ids = saved_ids();
+    if !ids.contains(&account.steam_id) { ids.push(account.steam_id); }
+    write_ids(&ids)
+}
+
+fn forget(id: u64) -> SessionResult {
+    let legacy_matches = legacy_account()?.is_some_and(|account| account.steam_id == id);
+    match credential(id)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(Failure::Credentials),
+    }?;
+    if legacy_matches {
+        legacy_credential()?.delete_credential().map_err(|_| Failure::Credentials)?;
+    }
+    let mut ids = saved_ids();
+    ids.retain(|saved| *saved != id);
+    write_ids(&ids)
+}
+
 async fn authorize(
     mode: Mode,
+    codes: &mut mpsc::UnboundedReceiver<String>,
     updates: &Sender<Event>,
     ctx: &egui::Context,
 ) -> SessionResult<(Connection, net::connection::Events, SavedAccount, Duration, u32)> {
-    let saved = match mode {
-        Mode::Saved => Some(load()?),
-        Mode::Qr { .. } => None,
-    };
+    let remember = mode.remembers();
     let (conn, mut events) = connect().await?;
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })
         .map_err(|_| Failure::Connect)?;
-    let account = match saved {
-        Some(account) => account,
-        None => tokio::time::timeout(Duration::from_secs(180), qr_login(&conn, updates, ctx))
+    let account = match mode {
+        Mode::Saved(id) => load(id)?,
+        Mode::Qr { .. } => tokio::time::timeout(Duration::from_secs(180), qr_login(&conn, updates, ctx))
             .await.map_err(|_| Failure::Confirm)??,
+        Mode::Password { name, password, .. } => tokio::time::timeout(
+            Duration::from_secs(180), password_login(&conn, name, password, codes, updates, ctx),
+        ).await.map_err(|_| Failure::Confirm)??,
     };
     if !account.valid() {
         return Err(Failure::Logon);
@@ -434,7 +613,7 @@ async fn authorize(
         protocol_version: Some(PROTOCOL_VERSION),
         client_os_type: Some(OS_TYPE_WIN11),
         client_language: Some("english".into()),
-        should_remember_password: Some(matches!(mode, Mode::Saved | Mode::Qr { remember: true })),
+        should_remember_password: Some(remember),
         account_name: Some(account.name.clone()),
         access_token: Some(account.refresh_token.clone()),
         machine_name: Some(DEVICE.into()),
@@ -464,6 +643,36 @@ async fn connect() -> SessionResult<(Connection, net::connection::Events)> {
         }
     }
     Err(Failure::Connect)
+}
+
+async fn password_login(
+    conn: &Connection,
+    name: String,
+    password: Zeroizing<String>,
+    codes: &mut mpsc::UnboundedReceiver<String>,
+    updates: &Sender<Event>,
+    ctx: &egui::Context,
+) -> SessionResult<SavedAccount> {
+    let result = auth::begin(conn, &name, &password, None, &auth::Device { name: DEVICE.into() }).await;
+    drop(password);
+    let mut pending = result.map_err(|_| Failure::Logon)?;
+    let guard = pending.code_guard().cloned().unwrap_or_else(|| pending.preferred());
+    if guard != auth::Guard::None { emit(updates, ctx, Event::Guard(guard.clone())); }
+    loop {
+        tokio::select! {
+            code = codes.recv(), if guard.needs_code() => {
+                let code = Zeroizing::new(code.ok_or(Failure::Confirm)?);
+                if pending.submit_code(conn, &code).await.is_err() {
+                    emit(updates, ctx, Event::GuardRejected);
+                }
+            }
+            _ = tokio::time::sleep(pending.interval) => {
+                if let Some(tokens) = pending.poll(conn).await.map_err(|_| Failure::Confirm)? {
+                    return Ok(SavedAccount { name: tokens.account_name, steam_id: tokens.steam_id, refresh_token: tokens.refresh_token });
+                }
+            }
+        }
+    }
 }
 
 async fn qr_login(conn: &Connection, updates: &Sender<Event>, ctx: &egui::Context) -> SessionResult<SavedAccount> {
@@ -582,5 +791,46 @@ mod tests {
         assert!(qr_image("https://s.team.example/q/1/123456").is_none());
         assert!(qr_image("https://s.team/q/../example").is_none());
         assert!(qr_image("https://s.team/q/1/123456?next=example").is_none());
+    }
+
+    #[test]
+    fn saved_accounts_are_scoped_by_steam_id() {
+        assert_eq!(parse_ids(br#"[76561197960287930,76561197960287931,76561197960287930,0]"#), [76561197960287930, 76561197960287931]);
+        assert!(parse_ids(&vec![b'0'; 4097]).is_empty());
+        assert_ne!(credential_name(76561197960287930), credential_name(76561197960287931));
+        let account = SavedAccount { name: "example".into(), steam_id: 76561197960287930, refresh_token: "private-token".into() };
+        let encoded = serde_json::to_string(&account).unwrap();
+        assert!(parse_account(76561197960287931, &encoded).is_err());
+        assert!(parse_account(76561197960287930, &encoded).is_ok());
+        assert!(!serde_json::to_string(&parse_ids(br#"[76561197960287930]"#)).unwrap().contains("private-token"));
+    }
+
+    #[test]
+    fn remember_password_controls_only_refresh_token_storage() {
+        assert!(!Mode::Password { name: "example".into(), password: Zeroizing::new("secret".into()), remember: false }.remembers());
+        assert!(Mode::Password { name: "example".into(), password: Zeroizing::new("secret".into()), remember: true }.remembers());
+    }
+
+    #[test]
+    fn closing_one_account_clears_its_library_before_another_opens() {
+        let ctx = egui::Context::default();
+        let mut account = Account::default();
+        account.state = State::SignedIn;
+        account.active_id = Some(76561197960265729);
+        account.games = vec![Game::new(10, "First account")];
+        let (events, receiver) = channel();
+        account.worker = Some((receiver, None));
+        events.send(Event::Finished(Ok(()))).unwrap();
+        assert!(account.poll(&ctx));
+        assert!(account.games().is_empty());
+        assert!(account.active_id.is_none());
+
+        let (events, receiver) = channel();
+        let (commands, _requests) = mpsc::unbounded_channel();
+        account.worker = Some((receiver, None));
+        events.send(Event::Library(vec![Game::new(20, "Second account")], commands, 76561197960265730)).unwrap();
+        assert!(account.poll(&ctx));
+        assert_eq!(account.games().iter().map(|game| game.id).collect::<Vec<_>>(), [20]);
+        assert_eq!(account.active_id, Some(76561197960265730));
     }
 }

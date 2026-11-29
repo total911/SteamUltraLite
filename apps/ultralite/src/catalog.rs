@@ -134,6 +134,9 @@ fn parse_game(id: u32, metadata: &str) -> Option<Game> {
         game.achievements = Some(categories.get("category_22").is_some());
         game.cards = Some(categories.get("category_29").is_some());
     }
+    if let Some(path) = common.obj("library_assets_full").and_then(capsule_path) {
+        model::art::remember(id, path);
+    }
     game.content = Some(model::OwnedApp {
         app_id: id,
         name: name.to_owned(),
@@ -153,6 +156,25 @@ fn parse_game(id: u32, metadata: &str) -> Option<Game> {
         ..Default::default()
     });
     Some(game)
+}
+
+fn capsule_path(assets: &vdf::Obj) -> Option<&str> {
+    for (_, value) in assets.iter() {
+        if let Some(path) = value.as_str()
+            && path.len() <= 200
+            && path.ends_with("/library_600x900.jpg")
+            && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".."
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'))
+        {
+            return Some(path);
+        }
+        if let Some(nested) = value.as_obj()
+            && let Some(path) = capsule_path(nested)
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 fn parse_cloud(info: &vdf::Obj) -> Option<model::CloudConfig> {
@@ -322,5 +344,9 @@ mod tests {
         assert_eq!(cloud.quota, 1_048_576);
         assert_eq!(cloud.save_files.len(), 1);
         assert_eq!(cloud.save_files[0].root, "WinAppDataLocalLow");
+        let art = vdf::parse(r#""assets" { "english" { "library_capsule" "hash/library_600x900.jpg" } }"#).unwrap();
+        assert_eq!(capsule_path(art.obj("assets").unwrap()), Some("hash/library_600x900.jpg"));
+        let unsafe_art = vdf::parse(r#""assets" { "library_capsule" "../library_600x900.jpg" }"#).unwrap();
+        assert!(capsule_path(unsafe_art.obj("assets").unwrap()).is_none());
     }
 }

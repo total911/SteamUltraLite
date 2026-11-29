@@ -14,6 +14,7 @@ proto.workspace = true
 prost.workspace = true
 tokio.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 qrcode.workspace = true
 rfd = "0.18"
 open.workspace = true
@@ -29,6 +30,7 @@ serde_json.workspace = true
 flate2.workspace = true
 sha1 = "0.10"
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }

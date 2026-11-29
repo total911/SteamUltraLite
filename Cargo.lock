@@ -5809,6 +5809,7 @@ dependencies = [
  "eframe",
  "flate2",
  "fs4",
+ "image",
  "keyring",
  "local",
  "model",
@@ -5828,6 +5829,7 @@ dependencies = [
  "tracing",
  "vdf",
  "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 

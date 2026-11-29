@@ -582,12 +582,12 @@ fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String>
         Err(e) => return Err(e.to_string()),
     }
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-    let dir = crate::store::config_dir().join("cloud-backups").join(t.app_id.to_string()).join(stamp.to_string());
+    let dir = backups_dir(t).join(stamp.to_string());
     crate::store::copy_private(path, &dir.join(safe)).map_err(|e| e.to_string())
 }
 
-pub fn backups_dir(app_id: AppId) -> PathBuf {
-    crate::store::config_dir().join("cloud-backups").join(app_id.to_string())
+pub fn backups_dir(t: &Target) -> PathBuf {
+    crate::store::config_dir().join("cloud-backups").join(t.account().to_string()).join(t.app_id.to_string())
 }
 
 struct RemoteFile {
@@ -1137,6 +1137,22 @@ mod tests {
         assert_eq!(decide(Some("b"), Some("c"), Some("a")), Plan::Conflict);
         assert_eq!(decide(Some("b"), Some("c"), None), Plan::Conflict);
         assert_eq!(decide(Some("a"), Some("a"), None), Plan::Same);
+    }
+
+    #[test]
+    fn snapshots_and_backups_are_account_scoped() {
+        let target = |steam_id| Target {
+            app_id: 599140,
+            steam_id,
+            install_dir: PathBuf::from("C:/Games/Graveyard Keeper"),
+            steam_root: None,
+            config: None,
+            cell_id: 0,
+        };
+        let first = target(76561197960265729);
+        let second = target(76561197960265730);
+        assert_ne!(snapshot_path(&first), snapshot_path(&second));
+        assert_ne!(backups_dir(&first), backups_dir(&second));
     }
 
     #[test]
