@@ -1199,6 +1199,7 @@ dependencies = [
  "cbc",
  "ecb",
  "flate2",
+ "fs4",
  "futures-util",
  "lzma-rs",
  "prost",

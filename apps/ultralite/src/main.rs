@@ -3,6 +3,9 @@
 mod account;
 mod cache;
 mod single_instance;
+mod favorites;
+mod verify;
+mod operations;
 mod catalog;
 mod library;
 mod install;
@@ -18,6 +21,7 @@ mod pics {
 }
 
 use std::path::PathBuf;
+use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui::{self, CentralPanel, ColorImage, ScrollArea, TextEdit, TextureHandle};
@@ -51,14 +55,25 @@ struct App {
     install_target: Option<PathBuf>,
     query: String,
     visible: Vec<usize>,
+    favorite_owner: Option<u64>,
+    favorite_ids: HashSet<u32>,
+    favorites_only: bool,
     problem: Option<String>,
-    scan: Option<Receiver<std::io::Result<Vec<Game>>>>,
+    scan: Option<Receiver<std::io::Result<(Vec<Game>, Vec<RootStat>)>>>,
+    root_stats: Vec<RootStat>,
     pending_remove: Option<u32>,
     pending_cloud_sync: Option<u32>,
     remove_task: Option<Receiver<Result<(), String>>>,
     art_loaded: Option<u32>,
     art_texture: Option<TextureHandle>,
     art_task: Option<(u32, Receiver<Option<ColorImage>>)>,
+}
+
+struct RootStat {
+    path: PathBuf,
+    games: usize,
+    free: Option<u64>,
+    total: Option<u64>,
 }
 
 impl App {
@@ -75,8 +90,12 @@ impl App {
             install_target: None,
             query: String::new(),
             visible: Vec::new(),
+            favorite_owner: None,
+            favorite_ids: HashSet::new(),
+            favorites_only: false,
             problem: None,
             scan: None,
+            root_stats: Vec::new(),
             pending_remove: None,
             pending_cloud_sync: None,
             remove_task: None,
@@ -97,7 +116,19 @@ impl App {
         self.problem = None;
         self.scan = Some(receiver);
         std::thread::spawn(move || {
-            let _ = sender.send(library::scan_roots(&roots));
+            let result = library::scan_roots(&roots).map(|games| {
+                let stats = roots.into_iter().map(|path| {
+                    let available = library::valid_root(&path);
+                    RootStat {
+                        games: if available { library::count_root(&path) } else { 0 },
+                        free: available.then(|| fs4::available_space(&path).ok()).flatten(),
+                        total: available.then(|| fs4::total_space(&path).ok()).flatten(),
+                        path,
+                    }
+                }).collect();
+                (games, stats)
+            });
+            let _ = sender.send(result);
             repaint.request_repaint();
         });
     }
@@ -105,14 +136,16 @@ impl App {
     fn receive_scan(&mut self) {
         let Some(scan) = &self.scan else { return };
         match scan.try_recv() {
-            Ok(Ok(games)) => self.installed = games,
+            Ok(Ok((games, stats))) => { self.installed = games; self.root_stats = stats; }
             Ok(Err(error)) => {
                 self.installed.clear();
+                self.root_stats.clear();
                 self.problem = Some(error.to_string());
             }
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.installed.clear();
+                self.root_stats.clear();
                 self.problem = Some(if self.russian { "Чтение прервано" } else { "Scan interrupted" }.into());
             }
         }
@@ -147,7 +180,11 @@ impl App {
     }
 
     fn refresh_visible(&mut self) {
-        self.visible = library::matches(self.games(), &self.query);
+        let games = self.view.games(&self.installed, self.account.games());
+        let mut visible = library::matches(games, &self.query);
+        if self.favorites_only { visible.retain(|index| self.favorite_ids.contains(&games[*index].id)); }
+        visible.sort_by_key(|index| !self.favorite_ids.contains(&games[*index].id));
+        self.visible = visible;
     }
 
     fn set_view(&mut self, view: View) {
@@ -249,6 +286,19 @@ impl App {
                     remove = Some(index);
                 }
                 ui.label(root.display().to_string());
+                if let Some(stat) = self.root_stats.iter().find(|stat| &stat.path == root) {
+                    if let (Some(free), Some(total)) = (stat.free, stat.total) {
+                        ui.label(if russian {
+                            format!("{} игр · свободно {} / {} ГиБ", stat.games, free / 1_073_741_824, total / 1_073_741_824)
+                        } else {
+                            format!("{} games · {} / {} GiB free", stat.games, free / 1_073_741_824, total / 1_073_741_824)
+                        });
+                    } else {
+                        ui.label(if russian { "Недоступна" } else { "Unavailable" });
+                    }
+                } else if !library::valid_root(root) {
+                    ui.label(if russian { "Недоступна" } else { "Unavailable" });
+                }
             });
         }
         if let Some(index) = remove {
@@ -264,6 +314,21 @@ impl App {
         let unknown = text("Нет данных", "Unknown");
         self.art_ui(ui, game.id);
         ui.heading(&game.name);
+        if let Some(owner) = self.favorite_owner {
+            let is_favorite = self.favorite_ids.contains(&game.id);
+            let label = if is_favorite { text("Убрать из избранного", "Remove from favorites") }
+                else { text("В избранное", "Add to favorites") };
+            if ui.button(label).clicked() {
+                let mut updated = self.favorite_ids.clone();
+                if !updated.insert(game.id) { updated.remove(&game.id); }
+                if favorites::save(owner, &updated).is_ok() {
+                    self.favorite_ids = updated;
+                    self.refresh_visible();
+                } else {
+                    self.problem = Some(text("Не удалось сохранить избранное", "Could not save favorites").into());
+                }
+            }
+        }
         ui.separator();
         ui.label(format!("{}: {}", text("Разработчик", "Developer"), game.developer.as_deref().unwrap_or(unknown)));
         ui.label(format!("{}: {}", text("Издатель", "Publisher"), game.publisher.as_deref().unwrap_or(unknown)));
@@ -330,7 +395,44 @@ impl App {
                     }
                 }
             }
-            let can_launch = game.install_dir.as_ref().is_some_and(|path| path.is_dir());
+            let can_update = self.account.is_signed_in() && !self.account.installing()
+                && !self.account.verifying() && !self.account.cloud_running() && game.library_root.is_some()
+                && game.content.as_ref().is_some_and(|app| !app.depots.is_empty());
+            if let Some((installed, current)) = game.build_id.zip(game.content.as_ref()
+                .and_then(|app| app.branches.iter().find(|branch| branch.name == "public"))
+                .map(|branch| branch.build_id)).filter(|(_, current)| *current > 0) {
+                ui.label(if installed == current {
+                    text("BuildID актуален", "BuildID is current")
+                } else {
+                    text("Доступно обновление по BuildID", "BuildID update available")
+                });
+            }
+            if ui.add_enabled(can_update, egui::Button::new(text("Проверить целостность", "Verify files"))).clicked() {
+                self.account.verify(game);
+            }
+            if self.account.verifying() { ui.label(text("Проверка файлов…", "Verifying files…")); }
+            if let Some(result) = self.account.verify_report(game.id).cloned() {
+                match result {
+                    Ok(report) => {
+                        ui.label(if russian {
+                            format!("Проверено: {} · повреждено: {} · отсутствует: {} · загрузка до {} МиБ",
+                                report.checked, report.damaged, report.missing, report.download_bytes.saturating_add(1_048_575) / 1_048_576)
+                        } else {
+                            format!("Checked: {} · damaged: {} · missing: {} · download up to {} MiB",
+                                report.checked, report.damaged, report.missing, report.download_bytes.saturating_add(1_048_575) / 1_048_576)
+                        });
+                        if report.damaged + report.missing > 0
+                            && ui.add_enabled(can_update, egui::Button::new(text("Восстановить файлы", "Repair files"))).clicked() {
+                            self.account.update(game, russian);
+                        }
+                    }
+                    Err(error) => { ui.label(error); }
+                }
+            }
+            if ui.add_enabled(can_update, egui::Button::new(text("Проверить и обновить", "Verify and update"))).clicked() {
+                self.account.update(game, russian);
+            }
+            let can_launch = !self.account.installing() && game.install_dir.as_ref().is_some_and(|path| path.is_dir());
             let launch_label = if launch::uses_steam(game.id) {
                 text("Запустить через Steam", "Launch through Steam")
             } else {
@@ -412,6 +514,11 @@ impl eframe::App for App {
         if self.account.poll(ui.ctx()) {
             self.set_view(if self.account.has_library() { View::Library } else { View::Installed });
         }
+        if self.favorite_owner != self.account.active_id() {
+            self.favorite_owner = self.account.active_id();
+            self.favorite_ids = self.favorite_owner.map(favorites::load).unwrap_or_default();
+            self.refresh_visible();
+        }
         if self.account.take_installed().is_some() {
             self.scan(ui.ctx());
             self.set_view(View::Installed);
@@ -447,6 +554,9 @@ impl eframe::App for App {
                         .desired_width(f32::INFINITY),
                 );
                 if search.changed() {
+                    self.refresh_visible();
+                }
+                if left.checkbox(&mut self.favorites_only, text("Только избранное", "Favorites only")).changed() {
                     self.refresh_visible();
                 }
                 left.separator();
@@ -489,7 +599,7 @@ fn load_roots() -> Vec<PathBuf> {
         if let Ok(bytes) = std::fs::read(&path) {
             if bytes.len() <= 16 * 1024 {
                 if let Ok(saved) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) {
-                    return saved.into_iter().filter(|path| library::valid_root(path)).collect();
+                    return saved.into_iter().filter(|path| library::configured_root(path)).collect();
                 }
             }
         }
@@ -499,12 +609,8 @@ fn load_roots() -> Vec<PathBuf> {
 
 fn save_roots(roots: &[PathBuf]) {
     let Some(path) = roots_file() else { return };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_ok() {
-            if let Ok(bytes) = serde_json::to_vec(roots) {
-                let _ = std::fs::write(path, bytes);
-            }
-        }
+    if let Ok(bytes) = serde_json::to_vec(roots) {
+        let _ = store::write_private(&path, &bytes);
     }
 }
 

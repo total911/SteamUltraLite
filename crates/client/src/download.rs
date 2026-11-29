@@ -250,14 +250,9 @@ pub async fn run(
         return Err("This account can't download any of this game's content".into());
     }
 
-    // Make sure it fits (a rough upper bound: the full new size).
+    // The depot installer checks exact staging space after it identifies
+    // files needing repair or update, before pre-allocating partial files.
     let need: u64 = jobs.iter().map(|j| j.manifest.original_size).sum();
-    if let Ok(free) = fs4::available_space(&req.library) {
-        let have: u64 = dir_size(&dir);
-        if need > free + have {
-            return Err(format!("Not enough disk space: needs {} MB more", (need - free - have) / 1_048_576));
-        }
-    }
 
     let manifests: Vec<depot::Manifest> = jobs.iter().map(|j| j.manifest.clone()).collect();
     // Depots installed before but not wanted now: only DLC the user turned
@@ -277,13 +272,20 @@ pub async fn run(
     }
     installed.extend(kept.iter().copied());
     // A new install creates its folder; an update writes into the game's.
-    // The folder is marked as new until the game is complete, so a new
-    // install resumed after a restart is still cleaned up fully if cancelled.
+    // The folder stays marked as new until completion, including after a
+    // cancelled attempt, so a retry can use completed files safely.
     let fresh = is_new_install(&old, &dir);
     let marker = dir.join(NEW_INSTALL);
     if fresh {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let _ = std::fs::write(&marker, b"");
+        match std::fs::symlink_metadata(&marker) {
+            Ok(meta) if local::is_symlink_or_reparse(&meta) || !meta.is_file() => return Err("Unsafe install marker".into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::OpenOptions::new().write(true).create_new(true).open(&marker).map_err(|e| e.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
     }
     // Steam's shared redistributables (DirectX, Visual C++...) the game uses,
     // into their own folder (`Steamworks Shared`), like Steam.
@@ -513,6 +515,7 @@ fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept
                 continue;
             }
             if let Ok(path) = depot::install::resolve_inside(dir, &f.name)
+                && file_matches(&path, &f.sha)
                 && std::fs::remove_file(&path).is_ok()
             {
                 removed += 1;
@@ -536,6 +539,7 @@ fn remove_added(req: &InstallRequest, dir: &Path, added: &[&depot::Manifest], be
     for m in added {
         for f in m.files.iter().filter(|f| !f.directory && !keep.contains(&norm(&f.name))) {
             if let Ok(path) = depot::install::resolve_inside(dir, &f.name)
+                && file_matches(&path, &f.sha)
                 && std::fs::remove_file(&path).is_ok()
             {
                 removed += 1;
@@ -545,8 +549,8 @@ fn remove_added(req: &InstallRequest, dir: &Path, added: &[&depot::Manifest], be
     tracing::info!("cancelled: removed {removed} files of depots this update was adding");
 }
 
-/// After a cancelled download: delete the folder of a new install, or just
-/// the unfinished `*.sirpart` files of an update (the game stays playable).
+/// After cancellation, remove unfinished `*.sirpart` files. Keep completed
+/// files, including in a new install, because the user may have added data.
 fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
     // Only ever inside <library>/steamapps/common/<game>.
     let common = req.library.join("steamapps").join("common");
@@ -591,13 +595,7 @@ fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
         tracing::warn!("cancelled: refusing {} outside {}", dir.display(), common.display());
         return;
     }
-    if fresh {
-        match std::fs::remove_dir_all(dir) {
-            Ok(()) => tracing::info!("cancelled: removed {}", dir.display()),
-            Err(e) => tracing::warn!("cancelled: couldn't remove {}: {e}", dir.display()),
-        }
-        return;
-    }
+    // Keep completed files and the marker for a safe retry after cancellation.
     // The note of what those files held goes with them.
     depot::resume::Record::remove(dir);
     let mut stack = vec![dir.to_path_buf()];
@@ -625,20 +623,20 @@ fn remove_unfinished(req: &InstallRequest, dir: &Path, fresh: bool) {
     tracing::info!("cancelled: removed {} MB of unfinished files in {}", freed / 1_048_576, dir.display());
 }
 
-fn dir_size(dir: &Path) -> u64 {
-    let mut total = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            match e.metadata() {
-                Ok(m) if m.is_dir() => stack.push(e.path()),
-                Ok(m) => total += m.len(),
-                Err(_) => {}
-            }
-        }
+fn file_matches(path: &Path, expected: &[u8]) -> bool {
+    use sha1::{Digest, Sha1};
+    if expected.len() != 20 { return false; }
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if local::is_symlink_or_reparse(&meta) || !meta.is_file() { return false; }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut sha = Sha1::new();
+    let mut block = [0u8; 64 * 1024];
+    loop {
+        let Ok(count) = std::io::Read::read(&mut file, &mut block) else { return false };
+        if count == 0 { break; }
+        sha.update(&block[..count]);
     }
-    total
+    sha.finalize().as_slice() == expected
 }
 
 fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, depots: &[(u32, u64, u64, Option<AppId>)], size: u64, owner: u64, scripts: &[(u32, String)], shared: &[(u32, AppId)]) -> std::io::Result<()> {
@@ -678,7 +676,23 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
     }
     let state = state.with_obj("UserConfig", user.clone()).with_obj("MountedConfig", user);
     let doc = vdf::Obj::default().with_obj("AppState", state);
-    std::fs::write(req.library.join("steamapps").join(format!("appmanifest_{}.acf", app.app_id)), vdf::write(&doc))
+    let path = req.library.join("steamapps").join(format!("appmanifest_{}.acf", app.app_id));
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && (local::is_symlink_or_reparse(&meta) || !meta.is_file()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Unsafe game manifest"));
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?.as_nanos();
+    let tmp = path.with_extension(format!("acf.{}.{stamp}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(vdf::write(&doc).as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
 }
 
 #[cfg(test)]
@@ -760,9 +774,9 @@ mod cancel_tests {
         assert!(game.join("game.exe").exists());
         assert!(!game.join("data").join("big.pak.sirpart").exists());
         assert!(!game.join(".sirresume").exists());
-        // A new install: the whole folder goes.
+        // A new install also keeps finished or user-created files.
         remove_unfinished(&req, &game, true);
-        assert!(!game.exists());
+        assert!(game.join("game.exe").exists());
         // Never outside steamapps/common.
         let other = lib.join("elsewhere");
         std::fs::create_dir_all(&other).unwrap();
@@ -838,12 +852,14 @@ mod cancel_tests {
             std::fs::write(game.join("big.pak.sirpart"), b"half").unwrap();
             std::fs::write(game.join(".sirresume"), b"sirresume 1\n").unwrap();
         };
-        // A new install left by the last session: the whole folder goes.
+        // A new install left by the last session keeps completed files.
         leave(&game);
         std::fs::write(game.join(NEW_INSTALL), b"").unwrap();
         assert!(is_new_install(&[], &game));
         discard(&req, &app);
-        assert!(!game.exists());
+        assert!(game.join("done.pak").exists());
+        assert!(!game.join("big.pak.sirpart").exists());
+        assert!(game.join(NEW_INSTALL).exists());
         // An update of an installed game: only the unfinished parts go.
         leave(&game);
         std::fs::write(lib.join("steamapps").join("appmanifest_7.acf"), "\"AppState\" { \"InstalledDepots\" { \"8\" { \"manifest\" \"1\" } } }").unwrap();
@@ -852,6 +868,7 @@ mod cancel_tests {
         assert!(!game.join("big.pak.sirpart").exists() && !game.join(".sirresume").exists());
         // A folder we didn't create is never treated as a new install.
         std::fs::remove_file(lib.join("steamapps").join("appmanifest_7.acf")).unwrap();
+        std::fs::remove_file(game.join(NEW_INSTALL)).unwrap();
         assert!(!is_new_install(&[], &game));
         let _ = std::fs::remove_dir_all(lib);
     }
@@ -860,6 +877,7 @@ mod cancel_tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
+    use sha1::Digest;
 
     #[test]
     fn dropped_and_added_cleanup_rejects_traversal() {
@@ -890,7 +908,7 @@ mod security_tests {
                 depot::manifest::FileEntry {
                     name: "dlc.pak".into(),
                     size: 3,
-                    sha: vec![0; 20],
+                    sha: sha1::Sha1::digest(b"dlc").to_vec(),
                     chunks: vec![],
                     directory: false,
                     executable: false,
@@ -914,10 +932,16 @@ mod security_tests {
         assert!(victim.exists(), "remove_dropped deleted outside install dir!");
         assert!(!game.join("dlc.pak").exists());
 
+        std::fs::write(game.join("dlc.pak"), b"user-change").unwrap();
+        remove_dropped(&req, &game, &[(77, 1)], &[]);
+        assert_eq!(std::fs::read(game.join("dlc.pak")).unwrap(), b"user-change");
         std::fs::write(game.join("dlc.pak"), b"dlc").unwrap();
         remove_added(&req, &game, &[&bad_manifest], &[]);
         assert!(victim.exists(), "remove_added deleted outside install dir!");
         assert!(!game.join("dlc.pak").exists());
+        std::fs::write(game.join("dlc.pak"), b"user-change").unwrap();
+        remove_added(&req, &game, &[&bad_manifest], &[]);
+        assert_eq!(std::fs::read(game.join("dlc.pak")).unwrap(), b"user-change");
         let _ = std::fs::remove_dir_all(&root);
     }
 

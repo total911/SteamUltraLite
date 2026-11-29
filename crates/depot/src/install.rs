@@ -353,6 +353,10 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             owner.insert(key_of(&f.name), i);
         }
     }
+    let old_hashes: HashMap<String, Vec<u8>> = jobs.iter()
+        .flat_map(|job| job.old.iter().flat_map(|manifest| &manifest.files))
+        .filter(|file| !file.directory && file.link.is_none())
+        .map(|file| (key_of(&file.name), file.sha.clone())).collect();
 
     // What an earlier, interrupted attempt already finished. Only entries
     // that still match what's on disk are carried over.
@@ -367,7 +371,6 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     let mut work: Vec<Work> = Vec::new();
     for (job_index, job) in jobs.iter().enumerate() {
         let key = Arc::new(job.key.clone());
-        let mut old_files: HashMap<String, &FileEntry> = HashMap::new();
         // Index of every verified chunk in the installed version, for reuse.
         let mut old_chunks: HashMap<&[u8], (PathBuf, u64)> = HashMap::new();
         for f in job.old.iter().flat_map(|m| &m.files).filter(|f| !f.directory && f.link.is_none()) {
@@ -378,7 +381,6 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             if !is_reg {
                 continue;
             }
-            old_files.insert(key_of(&f.name), f);
             for c in &f.chunks {
                 if c.sha.len() == 20 {
                     old_chunks.entry(c.sha.as_slice()).or_insert_with(|| (old_path.clone(), c.offset));
@@ -398,14 +400,13 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
             progress.disk_total.fetch_add(f.size, Ordering::Relaxed);
             report.files += 1;
             let fp = resume::fingerprint(f);
-            // Unchanged since the installed version, or finished by an
-            // earlier attempt, and the size matches: trust it.
-            let same_as_old = old_files.get(&key_of(&f.name)).is_some_and(|o| f.sha.len() == 20 && o.sha == f.sha);
-            let finished_before = f.sha.len() == 20 && saved.files.get(&fp) == Some(&FileState::Finished);
+            // Verify the installed bytes, even when the manifest ID matches.
             let size_ok = fs::symlink_metadata(&path)
                 .map(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() == f.size)
                 .unwrap_or(false);
-            if size_ok && (same_as_old || finished_before || sha1_file(&path).is_some_and(|h| f.sha.len() == 20 && h == f.sha)) {
+            if size_ok && f.sha.len() == 20
+                && ((f.size == 0 && f.sha.iter().all(|byte| *byte == 0))
+                    || sha1_file(&path).is_some_and(|h| h == f.sha)) {
                 report.skipped += 1;
                 progress.disk_done.fetch_add(f.size, Ordering::Relaxed);
                 record.mark_finished(fp);
@@ -447,6 +448,45 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     }
     progress.files_total.store(files.len(), Ordering::Relaxed);
 
+    let mut backups = Vec::new();
+    for (path, rel, _) in &files {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if is_symlink_or_reparse(&meta) || !meta.is_file() => {
+                return Err(Error::Format(format!("unsafe installed file: {}", path.display())));
+            }
+            Ok(meta) => {
+                let current = sha1_file(path).ok_or_else(|| Error::Format(format!("cannot read installed file: {}", path.display())))?;
+                if old_hashes.get(&key_of(rel)).is_none_or(|sha| sha != &current) {
+                    backups.push((path.clone(), rel.clone(), meta.len(), current));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    let staging_bytes = files.iter().try_fold(0_u64, |total, (_, _, file)| total.checked_add(file.size))
+        .ok_or_else(|| Error::Format("Staging size overflow".into()))?;
+    let backup_bytes = backups.iter().try_fold(0_u64, |total, (_, _, size, _)| total.checked_add(*size))
+        .ok_or_else(|| Error::Format("Backup size overflow".into()))?;
+    let required = staging_bytes.checked_add(backup_bytes).ok_or_else(|| Error::Format("Required size overflow".into()))?;
+    let free = fs4::available_space(dir)?;
+    if required > free {
+        return Err(Error::Format(format!("Not enough disk space before writing: need {} MiB, free {} MiB",
+            required.div_ceil(1_048_576), free / 1_048_576)));
+    }
+    if !backups.is_empty() {
+        let backup_dir = create_backup_dir(dir)?;
+        for (path, rel, _, sha) in backups {
+            let target = resolve_inside(&backup_dir, &rel)?;
+            if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+            fs::copy(&path, &target)?;
+            if sha1_file(&target).as_deref() != Some(sha.as_slice()) {
+                return Err(Error::Format(format!("backup verification failed: {}", path.display())));
+            }
+        }
+        tracing::info!("modified installed files were preserved in {}", backup_dir.display());
+    }
+
     // Pre-allocate partial files.
     for (path, rel, f) in &files {
         if let Some(parent) = path.parent() {
@@ -462,7 +502,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     // Empty files, and files an earlier attempt wrote completely, are done.
     for (i, (path, _, _)) in files.iter().enumerate() {
         if todo[i] == 0 {
-            finish_file(path)?;
+            finish_file(path, &files[i].2.sha)?;
             progress.files_done.fetch_add(1, Ordering::Relaxed);
             remaining[i].store(usize::MAX, Ordering::Relaxed);
             record.mark_finished(prints[i]);
@@ -518,13 +558,13 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 },
                 None => download(&cdn, &w, &progress, started).await?,
             };
-            let (path, _, _) = &files[w.file];
+            let (path, _, file) = &files[w.file];
             write_at(&part_path(path), w.chunk.offset, &data)?;
             checkpoint.wrote(w.file, w.index);
             progress.disk_done.fetch_add(data.len() as u64, Ordering::Relaxed);
             progress.written.fetch_add(data.len() as u64, Ordering::Relaxed);
             if remaining[w.file].fetch_sub(1, Ordering::AcqRel) == 1 {
-                finish_file(path)?;
+                finish_file(path, &file.sha)?;
                 checkpoint.finished(w.file);
                 progress.files_done.fetch_add(1, Ordering::Relaxed);
             }
@@ -546,15 +586,17 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         return Err(e);
     }
 
-    // Remove files the new version no longer has.
+    // Remove only unmodified files the new version no longer has.
     progress.set_phase(Phase::Finishing);
     #[cfg(unix)]
     unix_finish(dir, &jobs)?;
     for job in &jobs {
         if let Some(old) = &job.old {
-            let keep: std::collections::HashSet<String> = job.manifest.files.iter().map(|f| key_of(&f.name)).collect();
-            for f in old.files.iter().filter(|f| !f.directory && !keep.contains(&key_of(&f.name))) {
+            for f in old.files.iter().filter(|f| !f.directory && !owner.contains_key(&key_of(&f.name))) {
                 if let Ok(path) = resolve_inside(dir, &f.name)
+                    && fs::symlink_metadata(&path).is_ok_and(|meta| !is_symlink_or_reparse(&meta) && meta.is_file() && meta.len() == f.size)
+                    && ((f.size == 0 && f.sha.len() == 20 && f.sha.iter().all(|byte| *byte == 0))
+                        || sha1_file(&path).as_deref() == Some(f.sha.as_slice()))
                     && fs::remove_file(path).is_ok()
                 {
                     report.removed += 1;
@@ -569,6 +611,29 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
     report.downloaded_bytes = progress.downloaded.load(Ordering::Relaxed);
     progress.set_phase(Phase::Done);
     Ok(report)
+}
+
+fn create_backup_dir(dir: &Path) -> Result<PathBuf> {
+    let parent = dir.parent().ok_or_else(|| Error::Format("game directory has no parent".into()))?;
+    ensure_real_dir(parent)?;
+    let base = parent.join(".steam-ultralite-backups");
+    ensure_real_dir(&base)?;
+    fs::create_dir_all(&base)?;
+    let game = dir.file_name().ok_or_else(|| Error::Format("game directory has no name".into()))?;
+    let base = base.join(game);
+    ensure_real_dir(&base)?;
+    fs::create_dir_all(&base)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Format("clock is before Unix epoch".into()))?.as_nanos();
+    for attempt in 0..100 {
+        let path = base.join(format!("{now}-{}-{attempt}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    Err(Error::Format("could not create unique backup directory".into()))
 }
 
 /// Keeps the resume record up to date while chunks are written.
@@ -744,15 +809,89 @@ fn is_bundle_program(name: &str) -> bool {
     name.split('/').collect::<Vec<_>>().windows(3).any(|w| w[0].ends_with(".app") && w[1] == "Contents" && w[2] == "MacOS")
 }
 
-fn finish_file(path: &Path) -> Result<()> {
+fn finish_file(path: &Path, expected_sha: &[u8]) -> Result<()> {
     let part = part_path(path);
     ensure_not_symlink(&part)?;
     ensure_not_symlink(path)?;
-    if path.exists() {
-        fs::remove_file(path)?;
+    if expected_sha.len() != 20 {
+        return Err(Error::Format(format!("completed file has no SHA-1: {}", path.display())));
+    }
+    let empty_with_zero_sha = expected_sha.iter().all(|byte| *byte == 0)
+        && fs::symlink_metadata(&part).is_ok_and(|meta| !is_symlink_or_reparse(&meta) && meta.is_file() && meta.len() == 0);
+    if !empty_with_zero_sha && sha1_file(&part).as_deref() != Some(expected_sha) {
+        return Err(Error::Format(format!("completed file failed SHA-1 verification: {}", path.display())));
     }
     fs::rename(&part, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod finish_safety_tests {
+    use super::*;
+
+    fn entry(name: &str, data: &[u8]) -> FileEntry {
+        let sha = Sha1::digest(data).to_vec();
+        FileEntry {
+            name: name.into(), size: data.len() as u64, sha: sha.clone(),
+            chunks: vec![Chunk { sha, offset: 0, size: data.len() as u32, compressed: data.len() as u32 }],
+            directory: false, executable: false, install_script: false, link: None,
+        }
+    }
+
+    #[test]
+    fn failed_completion_keeps_the_installed_file() {
+        let root = std::env::temp_dir().join(format!("steam-ultralite-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let installed = root.join("game.bin");
+        std::fs::write(&installed, b"original").unwrap();
+        assert!(finish_file(&installed, &[]).is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), b"original");
+        std::fs::write(part_path(&installed), b"updated").unwrap();
+        let sha = Sha1::digest(b"updated");
+        assert!(finish_file(&installed, Sha1::digest(b"wrong").as_slice()).is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), b"original");
+        finish_file(&installed, &sha).unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), b"updated");
+        std::fs::write(part_path(&installed), b"").unwrap();
+        finish_file(&installed, &[0; 20]).unwrap();
+        assert_eq!(std::fs::metadata(&installed).unwrap().len(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_preserves_modified_and_obsolete_user_files() {
+        let root = std::env::temp_dir().join(format!("steam-ultralite-preserve-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("game");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("game.bin"), b"personal").unwrap();
+        fs::write(dir.join("source.bin"), b"updated").unwrap();
+        fs::write(dir.join("saves.dat"), b"user-save").unwrap();
+        let old = Manifest { files: vec![entry("game.bin", b"original"), entry("source.bin", b"updated"), entry("saves.dat", b"old-save")], ..Default::default() };
+        let new = Manifest { files: vec![entry("game.bin", b"updated")], ..Default::default() };
+        let job = DepotJob { depot: 1, manifest: new, key: Vec::new(), old: Some(old) };
+        let result = install(Arc::new(Cdn::new(Vec::new())), &dir, vec![job], Arc::new(Progress::default())).await.unwrap();
+        assert_eq!(result.removed, 1);
+        assert_eq!(fs::read(dir.join("game.bin")).unwrap(), b"updated");
+        assert_eq!(fs::read(dir.join("saves.dat")).unwrap(), b"user-save");
+        let base = root.join(".steam-ultralite-backups").join("game");
+        let backup = fs::read_dir(base).unwrap().next().unwrap().unwrap().path().join("game.bin");
+        assert_eq!(fs::read(backup).unwrap(), b"personal");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn insufficient_space_is_reported_before_file_write() {
+        let root = std::env::temp_dir().join(format!("steam-ultralite-space-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("game");
+        let file = FileEntry { size: u64::MAX, ..entry("huge.bin", b"") };
+        let job = DepotJob { depot: 1, manifest: Manifest { files: vec![file], ..Default::default() }, key: Vec::new(), old: None };
+        let error = install(Arc::new(Cdn::new(Vec::new())), &dir, vec![job], Arc::new(Progress::default())).await.unwrap_err();
+        assert!(error.to_string().contains("Not enough disk space"));
+        assert!(!dir.join("huge.bin.sirpart").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]

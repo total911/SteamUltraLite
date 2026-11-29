@@ -20,18 +20,29 @@ pub struct Game {
     pub achievement_progress: Option<(u32, u32)>,
     pub cloud_cached: bool,
     pub content: Option<model::OwnedApp>,
+    pub build_id: Option<u64>,
     search_name: String,
 }
 
 impl Game {
     pub fn new(id: u32, name: &str) -> Self {
-        Self { id, name: name.into(), developer: None, publisher: None, achievements: None, cards: None, install_dir: None, library_root: None, playtime_minutes: None, achievement_progress: None, cloud_cached: false, content: None, search_name: name.to_lowercase() }
+        Self { id, name: name.into(), developer: None, publisher: None, achievements: None, cards: None, install_dir: None, library_root: None, playtime_minutes: None, achievement_progress: None, cloud_cached: false, content: None, build_id: None, search_name: name.to_lowercase() }
     }
 }
 
 pub fn valid_root(path: &Path) -> bool {
     local_path(path) && path.join("steamapps").is_dir()
 }
+
+#[cfg(windows)]
+pub fn configured_root(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) && path.is_absolute()
+}
+
+#[cfg(not(windows))]
+pub fn configured_root(path: &Path) -> bool { path.is_absolute() }
 
 pub fn default_root() -> Option<PathBuf> {
     ["STEAM_ROOT", "ProgramFiles(x86)", "ProgramFiles"]
@@ -101,6 +112,11 @@ pub fn scan_roots(roots: &[PathBuf]) -> io::Result<Vec<Game>> {
     Ok(games)
 }
 
+pub fn count_root(root: &Path) -> usize {
+    let mut games = HashMap::new();
+    scan_folder(&root.join("steamapps"), &mut games).map_or(0, |()| games.len())
+}
+
 fn scan_root(root: &Path, games: &mut HashMap<u32, Game>) -> io::Result<()> {
     if !local_path(root) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected an absolute local drive path"));
@@ -154,6 +170,7 @@ fn scan_folder(steamapps: &Path, games: &mut HashMap<u32, Game>) -> io::Result<(
             continue;
         };
         let mut game = Game::new(id, name);
+        game.build_id = app.u64("buildid").filter(|id| *id > 0);
         if let Some(folder) = app.str("installdir").filter(|folder| valid_folder(folder)) {
             let dir = steamapps.join("common").join(folder);
             if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
@@ -225,6 +242,8 @@ mod tests {
 
         let games = scan_roots(&[primary.path().to_path_buf()]).unwrap();
         assert_eq!(games.iter().map(|game| game.id).collect::<Vec<_>>(), [16, 15]);
+        assert_eq!(count_root(primary.path()), 1);
+        assert_eq!(count_root(second.path()), 2);
         assert_eq!(matches(&games, " ЗВЁЗДНАЯ "), [1]);
         assert_eq!(matches(&games, "16"), [0]);
         assert!(matches(&games, "missing").is_empty());

@@ -11,7 +11,7 @@ use proto::*;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{cache, catalog, cloud, download, install, library::Game, store};
+use crate::{cache, catalog, cloud, download, install, library::{self, Game}, operations, store, verify};
 
 const SERVICE: &str = "dev.SteamUltraLite";
 const DEVICE: &str = "SteamUltraLite";
@@ -44,13 +44,15 @@ enum Event {
     CacheFailed,
     Loading,
     Library(Vec<Game>, mpsc::UnboundedSender<Command>, u64, String),
-    Installed(u32, Result<(), String>),
+    Installed(u32, Result<depot::Report, String>),
+    Verified(u32, Result<verify::Report, String>),
     CloudReport(model::CloudReport),
     Finished(SessionResult),
 }
 
 enum Command {
-    Install { app: model::OwnedApp, library: PathBuf, russian: bool, progress: Arc<depot::Progress> },
+    Install { app: model::OwnedApp, library: PathBuf, update_dir: Option<PathBuf>, russian: bool, progress: Arc<depot::Progress> },
+    Verify { app: model::OwnedApp, library: PathBuf, dir: PathBuf },
     Cloud { app_id: u32, install_dir: PathBuf, config: model::CloudConfig, mode: cloud::Mode },
 }
 
@@ -94,13 +96,18 @@ pub struct Account {
     install_result: Option<String>,
     installed_id: Option<u32>,
     install_russian: bool,
+    install_is_update: bool,
+    pending_op: Option<operations::Pending>,
+    verify_id: Option<u32>,
+    verify_report_id: Option<u32>,
+    verify_report: Option<Result<verify::Report, String>>,
     cloud_id: Option<u32>,
     cloud_report: Option<model::CloudReport>,
 }
 
 impl Default for Account {
     fn default() -> Self {
-        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, cached_at: None, cache_loaded: false, cache_error: false, retry_at: None, retry_attempt: 0, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
+        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, cached_at: None, cache_loaded: false, cache_error: false, retry_at: None, retry_attempt: 0, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, install_is_update: false, pending_op: None, verify_id: None, verify_report_id: None, verify_report: None, cloud_id: None, cloud_report: None }
     }
 }
 
@@ -115,6 +122,7 @@ impl Account {
                 self.cached_at = None;
             }
             self.active_id = Some(*id);
+            self.pending_op = operations::load(*id);
             self.active_name = self.saved_accounts.iter().find(|(saved, _)| saved == id).map(|(_, name)| name.clone());
             if let Some((games, synced_at)) = cache::load(*id) {
                 self.games = games;
@@ -124,6 +132,7 @@ impl Account {
         } else {
             self.games.clear();
             self.active_id = None;
+            self.pending_op = None;
             self.active_name = None;
             self.cached_at = None;
         }
@@ -163,21 +172,54 @@ impl Account {
 
     pub fn has_library(&self) -> bool { self.is_signed_in() || !self.games.is_empty() }
 
+    pub fn active_id(&self) -> Option<u64> { self.active_id }
+
     pub fn games(&self) -> &[Game] {
         &self.games
     }
 
     pub fn install(&mut self, game: &Game, library: PathBuf, russian: bool) {
+        self.start_download(game, library, None, russian);
+    }
+
+    pub fn update(&mut self, game: &Game, russian: bool) {
+        let (Some(library), Some(dir)) = (&game.library_root, &game.install_dir) else { return };
+        self.start_download(game, library.clone(), Some(dir.clone()), russian);
+    }
+
+    fn start_download(&mut self, game: &Game, library: PathBuf, update_dir: Option<PathBuf>, russian: bool) {
         let Some(app) = game.content.clone() else { return };
+        let Some(owner) = self.active_id else { return };
         let Some(commands) = &self.commands else { return };
-        if self.progress.is_some() { return; }
+        if self.progress.is_some() || self.verify_id.is_some() { return; }
+        if self.pending_op.as_ref().is_some_and(|pending|
+            pending.app_id != game.id || pending.library != library || pending.update_dir != update_dir) {
+            self.install_result = Some("Finish or forget the previous download first".into());
+            return;
+        }
+        let folder = if let Some(dir) = &update_dir {
+            dir.file_name().and_then(|name| name.to_str()).map(str::to_owned)
+        } else { download::install_folder_name(&app).ok() };
+        let Some(item) = folder.and_then(|folder| operations::Pending::new(owner, game.id, library.clone(), update_dir.clone(), folder)) else {
+            self.install_result = Some("Invalid download folder".into());
+            return;
+        };
+        if operations::save(&item).is_err() {
+            self.install_result = Some("Could not save download state".into());
+            return;
+        }
         let progress = Arc::new(depot::Progress::default());
         progress.concurrency.store(4, Ordering::Relaxed);
-        if commands.send(Command::Install { app, library, russian, progress: progress.clone() }).is_ok() {
+        let is_update = update_dir.is_some();
+        if commands.send(Command::Install { app, library, update_dir, russian, progress: progress.clone() }).is_ok() {
             self.install_russian = russian;
+            self.install_is_update = is_update;
             self.install_id = Some(game.id);
             self.install_result = None;
+            self.verify_report_id = None;
+            self.verify_report = None;
             self.progress = Some(progress);
+            self.pending_op = Some(item);
         }
     }
 
@@ -189,11 +231,28 @@ impl Account {
         self.progress.is_some()
     }
 
+    pub fn verify(&mut self, game: &Game) {
+        let (Some(app), Some(library), Some(dir), Some(commands)) =
+            (&game.content, &game.library_root, &game.install_dir, &self.commands) else { return };
+        if self.progress.is_some() || self.verify_id.is_some() || self.cloud_id.is_some() { return; }
+        if commands.send(Command::Verify { app: app.clone(), library: library.clone(), dir: dir.clone() }).is_ok() {
+            self.verify_id = Some(game.id);
+            self.verify_report_id = None;
+            self.verify_report = None;
+        }
+    }
+
+    pub fn verifying(&self) -> bool { self.verify_id.is_some() }
+
+    pub fn verify_report(&self, id: u32) -> Option<&Result<verify::Report, String>> {
+        self.verify_report.as_ref().filter(|_| self.verify_report_id == Some(id) && self.verify_id.is_none())
+    }
+
     pub fn cloud(&mut self, game: &Game, mode: cloud::Mode) {
         let Some(config) = game.content.as_ref().and_then(|app| app.cloud.clone()) else { return };
         let Some(install_dir) = game.install_dir.clone() else { return };
         let Some(commands) = &self.commands else { return };
-        if self.cloud_id.is_some() { return; }
+        if self.cloud_id.is_some() || self.verify_id.is_some() { return; }
         if commands.send(Command::Cloud { app_id: game.id, install_dir, config, mode }).is_ok() {
             self.cloud_id = Some(game.id);
             self.cloud_report = None;
@@ -229,6 +288,28 @@ impl Account {
         if let Some(message) = &self.install_result {
             ui.label(message);
         }
+        if let Some(item) = self.pending_op.clone() {
+            ui.label(if russian { format!("Незавершённая загрузка: {}", item.app_id) }
+                else { format!("Unfinished download: {}", item.app_id) });
+            let can_resume = self.is_signed_in() && self.progress.is_none()
+                && self.games.iter().any(|game| game.id == item.app_id)
+                && library::valid_root(&item.library);
+            if ui.add_enabled(can_resume, egui::Button::new(if russian { "Продолжить загрузку" } else { "Resume download" })).clicked() {
+                if let Some(game) = self.games.iter().find(|game| game.id == item.app_id).cloned() {
+                    let current = game.content.as_ref().and_then(|app| download::install_folder_name(app).ok());
+                    if item.update_dir.is_some() || current.as_deref() == Some(item.folder.as_str()) {
+                        self.start_download(&game, item.library, item.update_dir, russian);
+                    } else {
+                        self.install_result = Some("Game folder changed; resume refused".into());
+                    }
+                }
+            }
+            if self.progress.is_none()
+                && ui.button(if russian { "Забыть загрузку" } else { "Forget download" }).clicked() {
+                if operations::clear(item.steam_id).is_ok() { self.pending_op = None; }
+                else { self.install_result = Some("Could not clear download state".into()); }
+            }
+        }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
@@ -262,6 +343,9 @@ impl Account {
                     self.install_id = None;
                     self.cloud_id = None;
                     self.cloud_report = None;
+                    self.verify_id = None;
+                    self.verify_report_id = None;
+                    self.verify_report = None;
                     self.worker = None;
                     self.saved_accounts = saved_accounts();
                     if closing || matches!(result, Ok(())) {
@@ -271,6 +355,7 @@ impl Account {
                         self.cached_at = None;
                         self.retry_at = None;
                         self.retry_attempt = 0;
+                        self.pending_op = None;
                         self.state = State::SignedOut;
                     } else if let Some(id) = self.active_id {
                         if let Some((games, synced_at)) = cache::load(id) {
@@ -305,15 +390,31 @@ impl Account {
                 Event::CacheFailed => self.cache_error = true,
                 Event::Loading => self.state = State::Loading,
                 Event::Installed(id, result) => {
+                    let clear_pending = result.is_ok() || result.as_ref().err().is_some_and(|error| error == "cancelled");
                     self.progress = None;
                     self.install_id = None;
                     self.install_result = Some(match result {
-                        Ok(()) => {
+                        Ok(report) => {
                             self.installed_id = Some(id);
-                            if self.install_russian { "Установка завершена" } else { "Installation complete" }.into()
+                            if self.install_is_update {
+                                if report.downloaded_bytes == 0 && report.files == report.skipped {
+                                    if self.install_russian { "Файлы актуальны" } else { "Files are current" }.into()
+                                } else if self.install_russian { "Проверка и обновление завершены".into() }
+                                else { "Verification and update complete".into() }
+                            } else if self.install_russian { "Установка завершена".into() }
+                            else { "Installation complete".into() }
                         }
-                        Err(_) => if self.install_russian { "Установка остановлена или не удалась; проверь папку и повтори" } else { "Install stopped or failed; check the folder and retry" }.into(),
+                        Err(error) => if self.install_russian { format!("Установка не завершена: {error}") }
+                            else { format!("Install incomplete: {error}") },
                     });
+                    if clear_pending && let Some(owner) = self.active_id {
+                        if operations::clear(owner).is_ok() { self.pending_op = None; }
+                    }
+                }
+                Event::Verified(id, result) => {
+                    self.verify_id = None;
+                    self.verify_report_id = Some(id);
+                    self.verify_report = Some(result);
                 }
                 Event::CloudReport(report) => {
                     self.cloud_id = None;
@@ -329,6 +430,7 @@ impl Account {
                     self.retry_attempt = 0;
                     self.retry_at = None;
                     self.saved_accounts = saved_accounts();
+                    self.pending_op = operations::load(steam_id);
                     self.state = State::SignedIn;
                     changed = true;
                 }
@@ -560,12 +662,20 @@ async fn run(
             forget = &mut cancel => break forget.unwrap_or(false),
             _ = wait_event(&mut events, emsg::CLIENT_LOGGED_OFF) => return Err(Failure::Disconnected),
             Some(command) = requests.recv() => match command {
-            Command::Install { app, library, russian, progress } => {
+            Command::Install { mut app, library, update_dir, russian, progress } => {
                 let id = app.app_id;
-                let result = match install::request(&app, &library, russian) {
+                let request = if let Some(dir) = &update_dir {
+                    install::update_request(&app, &library, dir, russian)
+                } else {
+                    install::request(&app, &library, russian)
+                };
+                let result = match request {
                     Ok(request) if owned.contains(&id) => {
+                        if let Some(dir) = update_dir {
+                            app.install_dir = dir.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+                        }
                         let downloaded = tokio::select! {
-                            result = download::run(conn.clone(), app, owned.clone(), request, cell_id, None, account.steam_id, progress.clone()) => result.map(|_| ()),
+                            result = download::run(conn.clone(), app, owned.clone(), request, cell_id, None, account.steam_id, progress.clone()) => result,
                             _ = wait_event(&mut events, emsg::CLIENT_LOGGED_OFF) => return Err(Failure::Disconnected),
                             remove_saved = &mut cancel => {
                                 progress.stop.store(true, Ordering::Relaxed);
@@ -579,6 +689,23 @@ async fn run(
                     Err(error) => Err(error),
                 };
                 emit(updates, ctx, Event::Installed(id, result));
+            }
+            Command::Verify { mut app, library, dir } => {
+                let id = app.app_id;
+                let result = if owned.contains(&id) {
+                    match install::update_request(&app, &library, &dir, false) {
+                        Ok(request) => {
+                            app.install_dir = dir.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+                            tokio::select! {
+                                result = verify::run(&conn, &app, &request, &owned, cell_id) => result,
+                                _ = wait_event(&mut events, emsg::CLIENT_LOGGED_OFF) => return Err(Failure::Disconnected),
+                                _ = &mut cancel => return Ok(()),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else { Err("This account does not own the game".into()) };
+                emit(updates, ctx, Event::Verified(id, result));
             }
             Command::Cloud { app_id, install_dir, config, mode } => {
                 let target = cloud::Target {

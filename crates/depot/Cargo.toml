@@ -15,6 +15,7 @@ flate2.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+fs4 = "1"
 aes = "0.8"
 cbc = "0.1"
 ecb = "0.1"

@@ -37,13 +37,59 @@ pub fn request(app: &OwnedApp, library: &Path, russian: bool) -> Result<download
             }
         }
     }
-    if dir.exists() && !(dir.join(".sirnew").is_file() && dir.join(".sirresume").is_file()) {
-        return Err("Game folder already contains files".into());
+    if dir.exists() {
+        let marker = std::fs::symlink_metadata(dir.join(".sirnew")).map_err(|_| "Game folder already contains files")?;
+        if local::is_symlink_or_reparse(&marker) || !marker.is_file() {
+            return Err("Unsafe install marker".into());
+        }
     }
     Ok(download::InstallRequest {
         app_id: app.app_id,
         library: PathBuf::from(library),
         steam_root: PathBuf::from(library),
+        branch: "public".into(),
+        language: if russian { "russian" } else { "english" }.into(),
+        skip_dlc: Vec::new(),
+        add_dlc: Vec::new(),
+    })
+}
+
+pub fn update_request(app: &OwnedApp, root: &Path, dir: &Path, russian: bool) -> Result<download::InstallRequest, String> {
+    if app.app_id == 0 || !library::valid_root(root) { return Err("Game or library is unavailable".into()); }
+    for ancestor in root.ancestors().filter(|path| !path.as_os_str().is_empty()) {
+        depot::install::ensure_real_dir(ancestor).map_err(|_| "Unsafe library folder")?;
+    }
+    let steamapps = root.join("steamapps");
+    let common = steamapps.join("common");
+    depot::install::ensure_real_dir(&steamapps).map_err(|_| "Unsafe steamapps folder")?;
+    depot::install::ensure_real_dir(&common).map_err(|_| "Unsafe common folder")?;
+    local::validate_common_child(&common, dir)?;
+    depot::install::ensure_real_dir(dir).map_err(|_| "Unsafe game folder")?;
+    let cache = root.join("depotcache");
+    depot::install::ensure_real_dir(&cache).map_err(|_| "Unsafe depot cache")?;
+    if cache.exists() {
+        for entry in std::fs::read_dir(&cache).map_err(|_| "Could not inspect depot cache")? {
+            let entry = entry.map_err(|_| "Could not inspect depot cache")?;
+            let metadata = std::fs::symlink_metadata(entry.path()).map_err(|_| "Could not inspect depot cache")?;
+            if local::is_symlink_or_reparse(&metadata) { return Err("Unsafe depot cache entry".into()); }
+        }
+    }
+    let folder = dir.file_name().and_then(|name| name.to_str()).ok_or("Invalid game folder")?;
+    let manifest = steamapps.join(format!("appmanifest_{}.acf", app.app_id));
+    let metadata = std::fs::symlink_metadata(&manifest).map_err(|_| "Game manifest is unavailable")?;
+    if local::is_symlink_or_reparse(&metadata) || !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        return Err("Unsafe or oversized game manifest".into());
+    }
+    let text = std::fs::read_to_string(&manifest).map_err(|_| "Could not read game manifest")?;
+    let document = vdf::parse(&text).map_err(|_| "Invalid game manifest")?;
+    let state = document.obj("AppState").ok_or("Invalid game manifest")?;
+    if state.u64("appid") != Some(u64::from(app.app_id)) || state.str("installdir") != Some(folder) {
+        return Err("Game manifest changed; scan again".into());
+    }
+    Ok(download::InstallRequest {
+        app_id: app.app_id,
+        library: root.to_path_buf(),
+        steam_root: root.to_path_buf(),
         branch: "public".into(),
         language: if russian { "russian" } else { "english" }.into(),
         skip_dlc: Vec::new(),
@@ -134,11 +180,26 @@ mod tests {
         std::fs::write(steamapps.join("common/Test/.sirnew"), "").unwrap();
         std::fs::write(steamapps.join("common/Test/.sirresume"), "").unwrap();
         assert!(request(&app, root.path(), false).is_ok());
-        std::fs::remove_file(steamapps.join("common/Test/.sirnew")).unwrap();
         std::fs::remove_file(steamapps.join("common/Test/.sirresume")).unwrap();
+        assert!(request(&app, root.path(), false).is_ok());
+        std::fs::remove_file(steamapps.join("common/Test/.sirnew")).unwrap();
         std::fs::remove_dir(steamapps.join("common/Test")).unwrap();
         std::fs::write(steamapps.join("appmanifest_42.acf"), "existing").unwrap();
         assert!(request(&app, root.path(), false).is_err());
+    }
+
+    #[test]
+    fn update_accepts_only_matching_installed_game() {
+        let root = tempfile::tempdir().unwrap();
+        let steamapps = root.path().join("steamapps");
+        let dir = steamapps.join("common/Chosen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = steamapps.join("appmanifest_42.acf");
+        let state = vdf::Obj::default().with("appid", "42").with("installdir", "Chosen").with("StateFlags", "4");
+        std::fs::write(&manifest, vdf::write(&vdf::Obj::default().with_obj("AppState", state))).unwrap();
+        let app = OwnedApp { app_id: 42, name: "Chosen".into(), ..Default::default() };
+        assert!(update_request(&app, root.path(), &dir, false).is_ok());
+        assert!(update_request(&app, root.path(), &steamapps.join("common/Neighbour"), false).is_err());
     }
 }
 
