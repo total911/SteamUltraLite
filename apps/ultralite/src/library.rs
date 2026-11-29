@@ -18,13 +18,14 @@ pub struct Game {
     pub library_root: Option<PathBuf>,
     pub playtime_minutes: Option<u64>,
     pub achievement_progress: Option<(u32, u32)>,
+    pub cloud_cached: bool,
     pub content: Option<model::OwnedApp>,
     search_name: String,
 }
 
 impl Game {
     pub fn new(id: u32, name: &str) -> Self {
-        Self { id, name: name.into(), developer: None, publisher: None, achievements: None, cards: None, install_dir: None, library_root: None, playtime_minutes: None, achievement_progress: None, content: None, search_name: name.to_lowercase() }
+        Self { id, name: name.into(), developer: None, publisher: None, achievements: None, cards: None, install_dir: None, library_root: None, playtime_minutes: None, achievement_progress: None, cloud_cached: false, content: None, search_name: name.to_lowercase() }
     }
 }
 

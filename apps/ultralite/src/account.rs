@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle};
 use net::{Connection, Packet, emsg, eresult};
@@ -11,7 +11,7 @@ use proto::*;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{catalog, cloud, download, install, library::Game, store};
+use crate::{cache, catalog, cloud, download, install, library::Game, store};
 
 const SERVICE: &str = "dev.SteamUltraLite";
 const DEVICE: &str = "SteamUltraLite";
@@ -38,8 +38,10 @@ type SessionResult<T = ()> = Result<T, Failure>;
 
 enum Event {
     Qr(ColorImage),
+    Authorizing,
     Guard(auth::Guard),
     GuardRejected,
+    CacheFailed,
     Loading,
     Library(Vec<Game>, mpsc::UnboundedSender<Command>, u64, String),
     Installed(u32, Result<(), String>),
@@ -55,10 +57,14 @@ enum Command {
 enum State {
     SignedOut,
     Connecting,
+    Authorizing,
     Qr(TextureHandle),
     Guard(auth::Guard),
     Loading,
     SignedIn,
+    Offline,
+    Reconnecting,
+    Reauth,
     Closing,
     Failed(Failure),
 }
@@ -75,6 +81,11 @@ pub struct Account {
     saved_accounts: Vec<(u64, String)>,
     active_id: Option<u64>,
     active_name: Option<String>,
+    cached_at: Option<u64>,
+    cache_loaded: bool,
+    cache_error: bool,
+    retry_at: Option<Instant>,
+    retry_attempt: u32,
     next: Option<Mode>,
     worker: Option<(Receiver<Event>, Option<oneshot::Sender<bool>>)>,
     commands: Option<mpsc::UnboundedSender<Command>>,
@@ -89,13 +100,33 @@ pub struct Account {
 
 impl Default for Account {
     fn default() -> Self {
-        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
+        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, cached_at: None, cache_loaded: false, cache_error: false, retry_at: None, retry_attempt: 0, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, cloud_id: None, cloud_report: None }
     }
 }
 
 impl Account {
     fn start(&mut self, mode: Mode, ctx: &egui::Context) {
         self.login_password.zeroize();
+        self.retry_at = None;
+        self.cache_error = false;
+        if let Mode::Saved(id) = &mode {
+            if self.active_id != Some(*id) {
+                self.games.clear();
+                self.cached_at = None;
+            }
+            self.active_id = Some(*id);
+            self.active_name = self.saved_accounts.iter().find(|(saved, _)| saved == id).map(|(_, name)| name.clone());
+            if let Some((games, synced_at)) = cache::load(*id) {
+                self.games = games;
+                self.cached_at = Some(synced_at);
+                self.cache_loaded = true;
+            }
+        } else {
+            self.games.clear();
+            self.active_id = None;
+            self.active_name = None;
+            self.cached_at = None;
+        }
         let (updates, receiver) = channel();
         let (stop, cancelled) = oneshot::channel();
         let (code_sender, codes) = mpsc::unbounded_channel();
@@ -117,6 +148,7 @@ impl Account {
     }
 
     fn stop(&mut self, forget: bool) {
+        self.retry_at = None;
         if let Some((_, stop)) = &mut self.worker
             && let Some(stop) = stop.take()
         {
@@ -128,6 +160,8 @@ impl Account {
     pub fn is_signed_in(&self) -> bool {
         matches!(self.state, State::SignedIn)
     }
+
+    pub fn has_library(&self) -> bool { self.is_signed_in() || !self.games.is_empty() }
 
     pub fn games(&self) -> &[Game] {
         &self.games
@@ -198,7 +232,18 @@ impl Account {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        let Some((updates, _)) = &self.worker else { return false };
+        if self.cache_loaded {
+            self.cache_loaded = false;
+            return true;
+        }
+        let Some((updates, _)) = &self.worker else {
+            if let (Some(at), Some(id)) = (self.retry_at, self.active_id)
+                && Instant::now() >= at {
+                self.start(Mode::Saved(id), ctx);
+                self.state = State::Reconnecting;
+            }
+            return false;
+        };
         let mut changed = false;
         loop {
             let event = match updates.try_recv() {
@@ -209,9 +254,7 @@ impl Account {
             match event {
                 Event::Finished(result) => {
                     changed = true;
-                    self.games.clear();
-                    self.active_id = None;
-                    self.active_name = None;
+                    let closing = matches!(self.state, State::Closing);
                     self.code_sender = None;
                     self.guard_code.zeroize();
                     self.commands = None;
@@ -221,10 +264,34 @@ impl Account {
                     self.cloud_report = None;
                     self.worker = None;
                     self.saved_accounts = saved_accounts();
-                    self.state = match result {
-                        Ok(()) => State::SignedOut,
-                        Err(error) => State::Failed(error),
-                    };
+                    if closing || matches!(result, Ok(())) {
+                        self.games.clear();
+                        self.active_id = None;
+                        self.active_name = None;
+                        self.cached_at = None;
+                        self.retry_at = None;
+                        self.retry_attempt = 0;
+                        self.state = State::SignedOut;
+                    } else if let Some(id) = self.active_id {
+                        if let Some((games, synced_at)) = cache::load(id) {
+                            self.games = games;
+                            self.cached_at = Some(synced_at);
+                        }
+                        let error = result.err().unwrap_or(Failure::Disconnected);
+                        if matches!(error, Failure::Connect | Failure::Disconnected | Failure::Library)
+                            && self.saved_accounts.iter().any(|(saved, _)| *saved == id) {
+                            self.retry_attempt = self.retry_attempt.saturating_add(1);
+                            let delay = retry_delay(self.retry_attempt);
+                            self.retry_at = Some(Instant::now() + delay);
+                            ctx.request_repaint_after(delay);
+                            self.state = State::Offline;
+                        } else {
+                            self.retry_at = None;
+                            self.state = State::Reauth;
+                        }
+                    } else {
+                        self.state = State::Failed(result.err().unwrap_or(Failure::Disconnected));
+                    }
                     if let Some(mode) = self.next.take() {
                         self.start(mode, ctx);
                     }
@@ -232,8 +299,10 @@ impl Account {
                 }
                 _ if matches!(self.state, State::Closing) => {}
                 Event::Qr(image) => self.state = State::Qr(ctx.load_texture("Steam Guard", image, egui::TextureOptions::NEAREST)),
+                Event::Authorizing => self.state = State::Authorizing,
                 Event::Guard(guard) => self.state = State::Guard(guard),
                 Event::GuardRejected => self.guard_error = true,
+                Event::CacheFailed => self.cache_error = true,
                 Event::Loading => self.state = State::Loading,
                 Event::Installed(id, result) => {
                     self.progress = None;
@@ -256,6 +325,9 @@ impl Account {
                     self.games = games;
                     self.active_id = Some(steam_id);
                     self.active_name = Some(name);
+                    self.cached_at = None;
+                    self.retry_attempt = 0;
+                    self.retry_at = None;
                     self.saved_accounts = saved_accounts();
                     self.state = State::SignedIn;
                     changed = true;
@@ -264,21 +336,48 @@ impl Account {
         }
     }
 
+    fn clear_cache(&mut self, id: u64) {
+        if cache::clear(id).is_err() {
+            self.cache_error = true;
+        } else if self.active_id == Some(id) && !self.is_signed_in() {
+            self.games.clear();
+            self.cached_at = None;
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, russian: bool) {
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
         let mut next = None;
         let mut sign_out = false;
         let mut disconnect = false;
+        let mut remove_saved = None;
         match &self.state {
-            State::SignedOut | State::Failed(_) => {
+            State::SignedOut | State::Failed(_) | State::Offline | State::Reauth => {
+                if matches!(self.state, State::Offline | State::Reauth) {
+                    ui.label(if matches!(self.state, State::Offline) {
+                        text("Автономный режим: сохранённая библиотека. Повторное подключение запланировано.", "Offline: saved library. Reconnection scheduled.")
+                    } else {
+                        text("Требуется повторный вход. Сохранённая библиотека доступна.", "Sign in again. Saved library is available.")
+                    });
+                }
+                if let Some(synced_at) = self.cached_at {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .map_or(synced_at, |time| time.as_secs());
+                    let minutes = now.saturating_sub(synced_at) / 60;
+                    ui.label(if russian { format!("Кэш библиотеки обновлён {minutes} мин назад") }
+                        else { format!("Library cache updated {minutes} min ago") });
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(text("Войти по QR", "Sign in with QR")).clicked() {
                         next = Some(Mode::Qr { remember: self.remember });
                     }
                     for (id, name) in &self.saved_accounts {
-                        if ui.button(name).clicked() {
-                            next = Some(Mode::Saved(*id));
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(name).clicked() { next = Some(Mode::Saved(*id)); }
+                            if ui.button(text("Удалить сохранённый вход", "Remove saved sign-in")).clicked() {
+                                remove_saved = Some(*id);
+                            }
+                        });
                     }
                     ui.checkbox(&mut self.remember, text("Запомнить вход", "Remember sign-in"));
                 });
@@ -305,14 +404,21 @@ impl Account {
                         Failure::Disconnected => text("Соединение со Steam потеряно", "Connection to Steam was lost"),
                     });
                 }
+                if let Some(id) = self.active_id {
+                    if ui.button(text("Очистить кэш аккаунта", "Clear account cache")).clicked() {
+                        self.clear_cache(id);
+                    }
+                }
             }
-            State::Connecting | State::Loading => {
+            State::Connecting | State::Authorizing | State::Loading | State::Reconnecting => {
                 let loading = matches!(self.state, State::Loading);
                 ui.horizontal(|ui| {
                     ui.label(if loading {
                         text("Получение библиотеки Steam…", "Loading your Steam library…")
                     } else {
-                        text("Подключение к Steam…", "Connecting to Steam…")
+                        if matches!(self.state, State::Reconnecting) { text("Переподключение к Steam…", "Reconnecting to Steam…") }
+                        else if matches!(self.state, State::Authorizing) { text("Авторизация Steam…", "Signing in to Steam…") }
+                        else { text("Подключение к Steam…", "Connecting to Steam…") }
                     });
                     if ui.button(text("Отмена", "Cancel")).clicked() {
                         self.stop(false);
@@ -353,6 +459,10 @@ impl Account {
                 if let Some(name) = &self.active_name {
                     ui.label(name);
                 }
+                if let Some(id) = self.active_id
+                    && ui.button(text("Очистить кэш аккаунта", "Clear account cache")).clicked() {
+                    self.clear_cache(id);
+                }
                 let idle = !self.installing() && !self.cloud_running();
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(idle, egui::Button::new(text("Добавить аккаунт", "Add account"))).clicked() {
@@ -375,6 +485,21 @@ impl Account {
         }
         if sign_out { self.stop(true); }
         if disconnect { self.stop(false); }
+        if let Some(id) = remove_saved {
+            if forget(id).is_ok() {
+                self.saved_accounts = saved_accounts();
+                if self.active_id == Some(id) && !self.is_signed_in() {
+                    self.games.clear();
+                    self.active_id = None;
+                    self.active_name = None;
+                    self.cached_at = None;
+                    self.retry_at = None;
+                    self.state = State::SignedOut;
+                }
+            } else {
+                self.state = State::Failed(Failure::Credentials);
+            }
+        }
         if let Some(mode) = next {
             if self.is_signed_in() {
                 self.next = Some(mode);
@@ -383,6 +508,7 @@ impl Account {
                 self.start(mode, ui.ctx());
             }
         }
+        if self.cache_error { ui.label(text("Не удалось сохранить или очистить кэш библиотеки", "Could not save or clear library cache")); }
     }
 }
 
@@ -422,6 +548,9 @@ async fn run(
     };
     if save_new {
         save(&account)?;
+    }
+    if cache::save(account.steam_id, &games).is_err() {
+        emit(updates, ctx, Event::CacheFailed);
     }
     let owned: HashSet<u32> = games.iter().map(|game| game.id).collect();
     let (commands, mut requests) = mpsc::unbounded_channel();
@@ -551,6 +680,12 @@ fn saved_accounts() -> Vec<(u64, String)> {
     }).collect()
 }
 
+fn retry_delay(attempt: u32) -> Duration {
+    let base = 2_u64.saturating_pow(attempt.min(5)).min(60);
+    let jitter = u64::from_str_radix(&auth::random_hex(2), 16).unwrap_or(0) % 1000;
+    Duration::from_secs(base) + Duration::from_millis(jitter)
+}
+
 fn write_ids(ids: &[u64]) -> SessionResult {
     let bytes = serde_json::to_vec(ids).map_err(|_| Failure::Credentials)?;
     store::write_private(&index_path(), &bytes).map_err(|_| Failure::Credentials)
@@ -607,6 +742,7 @@ async fn authorize(
     let (conn, mut events) = connect().await?;
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })
         .map_err(|_| Failure::Connect)?;
+    emit(updates, ctx, Event::Authorizing);
     let account = match mode {
         Mode::Saved(id) => load(id)?,
         Mode::Qr { .. } => tokio::time::timeout(Duration::from_secs(180), qr_login(&conn, updates, ctx))
@@ -844,5 +980,45 @@ mod tests {
         assert_eq!(account.games().iter().map(|game| game.id).collect::<Vec<_>>(), [20]);
         assert_eq!(account.active_id, Some(76561197960265730));
         assert_eq!(account.active_name.as_deref(), Some("second_login"));
+    }
+
+    #[test]
+    fn reconnect_delay_is_bounded_and_old_session_events_are_ignored() {
+        assert!(retry_delay(1) >= Duration::from_secs(2));
+        assert!(retry_delay(100) < Duration::from_secs(61));
+        let ctx = egui::Context::default();
+        let mut account = Account::default();
+        account.state = State::Closing;
+        let (events, receiver) = channel();
+        let (commands, _requests) = mpsc::unbounded_channel();
+        account.worker = Some((receiver, None));
+        events.send(Event::Library(vec![Game::new(10, "stale")], commands, 1, "stale".into())).unwrap();
+        events.send(Event::Finished(Ok(()))).unwrap();
+        assert!(account.poll(&ctx));
+        assert!(account.games.is_empty());
+        assert!(account.active_id.is_none());
+    }
+
+    #[test]
+    fn expired_token_requires_new_sign_in_and_failed_first_connection_stays_signed_out() {
+        let ctx = egui::Context::default();
+        let mut account = Account::default();
+        account.active_id = Some(76561197960265729);
+        account.games = vec![Game::new(10, "Cached game")];
+        account.state = State::Authorizing;
+        let (events, receiver) = channel();
+        account.worker = Some((receiver, None));
+        events.send(Event::Finished(Err(Failure::Logon))).unwrap();
+        assert!(account.poll(&ctx));
+        assert!(matches!(account.state, State::Reauth));
+        assert_eq!(account.games[0].id, 10);
+        assert!(account.retry_at.is_none());
+
+        account.active_id = None;
+        let (events, receiver) = channel();
+        account.worker = Some((receiver, None));
+        events.send(Event::Finished(Err(Failure::Connect))).unwrap();
+        assert!(account.poll(&ctx));
+        assert!(matches!(account.state, State::Failed(Failure::Connect)));
     }
 }

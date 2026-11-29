@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod account;
+mod cache;
+mod single_instance;
 mod catalog;
 mod library;
 mod install;
@@ -168,6 +170,7 @@ impl App {
                 game.cards = owned.cards;
                 game.playtime_minutes = owned.playtime_minutes;
                 game.achievement_progress = owned.achievement_progress;
+                game.cloud_cached = owned.cloud_cached;
                 game.content = owned.content.clone();
             }
         }
@@ -272,6 +275,9 @@ impl App {
         };
         ui.label(format!("{}: {}", text("Достижения", "Achievements"), availability(game.achievements)));
         ui.label(format!("{}: {}", text("Карточки Steam", "Steam Trading Cards"), availability(game.cards)));
+        if game.cloud_cached || game.content.as_ref().and_then(|app| app.cloud.as_ref()).is_some() {
+            ui.label(text("Steam Cloud: есть", "Steam Cloud: available"));
+        }
         if self.view == View::Installed {
             if let Some(minutes) = game.playtime_minutes {
                 ui.label(if russian { format!("Время в игре: {} ч {} мин", minutes / 60, minutes % 60) } else { format!("Playtime: {} h {} min", minutes / 60, minutes % 60) });
@@ -404,7 +410,7 @@ impl eframe::App for App {
         self.receive_remove(ui.ctx());
         self.receive_art(ui.ctx());
         if self.account.poll(ui.ctx()) {
-            self.set_view(if self.account.is_signed_in() { View::Library } else { View::Installed });
+            self.set_view(if self.account.has_library() { View::Library } else { View::Installed });
         }
         if self.account.take_installed().is_some() {
             self.scan(ui.ctx());
@@ -417,7 +423,7 @@ impl eframe::App for App {
             self.account.ui(ui, russian);
             self.account.install_ui(ui, russian);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.account.is_signed_in(), |ui| {
+                ui.add_enabled_ui(self.account.has_library(), |ui| {
                     if ui.selectable_label(self.view == View::Library, text("Библиотека Steam", "Steam library")).clicked() {
                         self.set_view(View::Library);
                     }
@@ -503,6 +509,11 @@ fn save_roots(roots: &[PathBuf]) {
 }
 
 fn main() -> eframe::Result {
+    let _instance = match single_instance::acquire(TITLE) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(error) => { eprintln!("Could not guard application instance: {error}"); return Ok(()); }
+    };
     eframe::run_native(
         TITLE,
         eframe::NativeOptions {
