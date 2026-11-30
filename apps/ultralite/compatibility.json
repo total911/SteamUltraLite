@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "games": [
+    {
+      "app_id": 3048420,
+      "name": "Set Yourself on Fire",
+      "executable": "SetYourselfonFire.exe",
+      "bitness": 64,
+      "status": "direct",
+      "tested_build_id": 25793065,
+      "verified_on": "2026-11-29",
+      "limitations": "Menu confirmed with the official Steam client closed; Steamworks features were not tested."
+    },
+    {
+      "app_id": 757170,
+      "name": "KOLOBOK",
+      "executable": "2D Kolobok.exe",
+      "bitness": 32,
+      "status": "direct",
+      "tested_build_id": 2316778,
+      "verified_on": "2026-11-29",
+      "limitations": "Menu confirmed with the official Steam client closed; Steamworks features were not tested."
+    },
+    {
+      "app_id": 260750,
+      "name": "Neighbours from Hell",
+      "executable": "bin/game.exe",
+      "bitness": 32,
+      "status": "steam",
+      "tested_build_id": 2014900,
+      "verified_on": "2026-11-29",
+      "limitations": "Direct executable opened the official Steam client; standalone gameplay was not confirmed."
+    }
+  ]
+}

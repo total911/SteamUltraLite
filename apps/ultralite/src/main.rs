@@ -21,8 +21,9 @@ mod pics {
 }
 
 use std::path::PathBuf;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Duration;
 
 use eframe::egui::{self, CentralPanel, ColorImage, ScrollArea, TextEdit, TextureHandle};
 
@@ -67,6 +68,9 @@ struct App {
     art_loaded: Option<u32>,
     art_texture: Option<TextureHandle>,
     art_task: Option<(u32, Receiver<Option<ColorImage>>)>,
+    running: HashMap<u32, launch::Session>,
+    last_session: HashMap<u32, Duration>,
+    launch_fallback: Option<u32>,
 }
 
 struct RootStat {
@@ -102,6 +106,9 @@ impl App {
             art_loaded: None,
             art_texture: None,
             art_task: None,
+            running: HashMap::new(),
+            last_session: HashMap::new(),
+            launch_fallback: None,
         };
         if !app.roots.is_empty() {
             app.scan(ctx);
@@ -308,6 +315,28 @@ impl App {
         }
     }
 
+    fn poll_sessions(&mut self, ctx: &egui::Context) {
+        let mut finished = Vec::new();
+        for (&id, session) in &mut self.running {
+            match session.try_wait() {
+                Ok(Some(status)) => finished.push((id, session.elapsed(), !status.success())),
+                Ok(None) => {},
+                Err(error) => {
+                    self.problem = Some(format!("Could not check game process: {error}"));
+                }
+            }
+        }
+        for (id, duration, failed) in finished {
+            self.running.remove(&id);
+            self.last_session.insert(id, duration);
+            if failed {
+                self.launch_fallback = Some(id);
+                self.problem = Some(format!("Game {id} exited with an error"));
+            }
+        }
+        if !self.running.is_empty() { ctx.request_repaint_after(Duration::from_secs(1)); }
+    }
+
     fn details_ui(&mut self, ui: &mut egui::Ui, game: &Game) {
         let russian = self.russian;
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
@@ -396,6 +425,7 @@ impl App {
                 }
             }
             let can_update = self.account.is_signed_in() && !self.account.installing()
+                && !self.running.contains_key(&game.id)
                 && !self.account.verifying() && !self.account.cloud_running() && game.library_root.is_some()
                 && game.content.as_ref().is_some_and(|app| !app.depots.is_empty());
             if let Some((installed, current)) = game.build_id.zip(game.content.as_ref()
@@ -432,25 +462,43 @@ impl App {
             if ui.add_enabled(can_update, egui::Button::new(text("Проверить и обновить", "Verify and update"))).clicked() {
                 self.account.update(game, russian);
             }
-            let can_launch = !self.account.installing() && game.install_dir.as_ref().is_some_and(|path| path.is_dir());
-            let launch_label = if launch::uses_steam(game.id) {
+            let compatibility = launch::status(game);
+            ui.label(compatibility.label(russian));
+            if let Some(session) = self.running.get(&game.id) {
+                let seconds = session.elapsed().as_secs();
+                ui.label(format!("{}: {}:{:02}", text("В игре", "Playing"), seconds / 60, seconds % 60));
+            }
+            if let Some(duration) = self.last_session.get(&game.id) {
+                let seconds = duration.as_secs();
+                ui.label(format!("{}: {}:{:02}", text("Последний сеанс", "Last session"), seconds / 60, seconds % 60));
+            }
+            let can_launch = !self.account.installing() && !self.running.contains_key(&game.id)
+                && game.install_dir.as_ref().is_some_and(|path| path.is_dir());
+            let launch_label = if compatibility != launch::Status::Direct {
                 text("Запустить через Steam", "Launch through Steam")
             } else {
                 text("Запустить", "Launch")
             };
             if ui.add_enabled(can_launch, egui::Button::new(launch_label)).clicked() {
-                if let Err(error) = launch::start(game) {
-                    self.problem = Some(error);
+                match launch::start(game) {
+                    Ok(Some(session)) => { self.running.insert(game.id, session); self.launch_fallback = None; },
+                    Ok(None) => { self.launch_fallback = None; },
+                    Err(error) => { self.problem = Some(error); self.launch_fallback = Some(game.id); },
                 }
             }
+            if self.launch_fallback == Some(game.id)
+                && ui.add_enabled(can_launch, egui::Button::new(text("Запустить через Steam", "Launch through Steam"))).clicked() {
+                if let Err(error) = launch::start_steam(game.id) { self.problem = Some(error); }
+                else { self.launch_fallback = None; }
+            }
             let can_remove = game.install_dir.is_some() && game.library_root.is_some()
-                && self.remove_task.is_none() && !self.account.installing();
+                && self.remove_task.is_none() && !self.account.installing() && !self.running.contains_key(&game.id);
             if self.pending_remove == Some(game.id) {
                 ui.label(text(
                     "Удалятся файлы игры, включая сохранения внутри её папки.",
                     "Game files, including saves inside its folder, will be deleted.",
                 ));
-                if ui.button(text("Подтвердить удаление", "Confirm removal")).clicked() {
+                if ui.add_enabled(can_remove, egui::Button::new(text("Подтвердить удаление", "Confirm removal"))).clicked() {
                     let (sender, receiver) = channel();
                     let game = game.clone();
                     let repaint = ui.ctx().clone();
@@ -508,6 +556,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_sessions(ui.ctx());
         self.receive_scan();
         self.receive_remove(ui.ctx());
         self.receive_art(ui.ctx());
@@ -581,7 +630,9 @@ impl eframe::App for App {
                 }
                 columns[1].separator();
                 if let Some(game) = self.selected_game() {
-                    self.details_ui(&mut columns[1], &game);
+                    ScrollArea::vertical().id_salt("game_details").show(&mut columns[1], |ui| {
+                        self.details_ui(ui, &game);
+                    });
                 } else {
                     columns[1].label(text("Выбери игру слева", "Select a game on the left"));
                 }
