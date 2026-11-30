@@ -53,7 +53,7 @@ enum Event {
 enum Command {
     Install { app: model::OwnedApp, library: PathBuf, update_dir: Option<PathBuf>, russian: bool, progress: Arc<depot::Progress> },
     Verify { app: model::OwnedApp, library: PathBuf, dir: PathBuf },
-    Cloud { app_id: u32, install_dir: PathBuf, config: model::CloudConfig, mode: cloud::Mode },
+    Cloud { app_id: u32, install_dir: PathBuf, config: model::CloudConfig, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String> },
 }
 
 enum State {
@@ -248,15 +248,53 @@ impl Account {
         self.verify_report.as_ref().filter(|_| self.verify_report_id == Some(id) && self.verify_id.is_none())
     }
 
-    pub fn cloud(&mut self, game: &Game, mode: cloud::Mode) {
-        let Some(config) = game.content.as_ref().and_then(|app| app.cloud.clone()) else { return };
-        let Some(install_dir) = game.install_dir.clone() else { return };
-        let Some(commands) = &self.commands else { return };
-        if self.cloud_id.is_some() || self.verify_id.is_some() { return; }
-        if commands.send(Command::Cloud { app_id: game.id, install_dir, config, mode }).is_ok() {
+    pub fn cloud(&mut self, game: &Game, mode: cloud::Mode) -> bool {
+        self.cloud_resolve(game, mode, Vec::new(), Vec::new())
+    }
+
+    pub fn cloud_resolve(&mut self, game: &Game, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String>) -> bool {
+        if !matches!(crate::steam_process::running(), Ok(false)) {
+            self.cloud_report = Some(model::CloudReport {
+                app_id: game.id,
+                errors: vec![(String::new(), "Close official Steam before using UltraLite Cloud".into())],
+                ..Default::default()
+            });
+            return false;
+        }
+        let Some(config) = game.content.as_ref().and_then(|app| app.cloud.clone()) else { return false };
+        let Some(install_dir) = game.install_dir.clone() else { return false };
+        let Some(commands) = &self.commands else { return false };
+        if self.cloud_id.is_some() || self.verify_id.is_some() || self.progress.is_some() { return false; }
+        if commands.send(Command::Cloud { app_id: game.id, install_dir, config, mode, keep_local, keep_cloud }).is_ok() {
             self.cloud_id = Some(game.id);
             self.cloud_report = None;
+            true
+        } else {
+            false
         }
+    }
+
+    pub fn cloud_local_path(&self, game: &Game, name: &str) -> Option<PathBuf> {
+        let target = cloud::Target {
+            app_id: game.id,
+            steam_id: self.active_id?,
+            install_dir: game.install_dir.clone()?,
+            steam_root: local::find_steam_root(),
+            config: game.content.as_ref()?.cloud.clone(),
+            cell_id: 0,
+        };
+        target.local_path(name)
+    }
+
+    pub fn cloud_backups_dir(&self, game: &Game) -> Option<PathBuf> {
+        Some(cloud::backups_dir(&cloud::Target {
+            app_id: game.id,
+            steam_id: self.active_id?,
+            install_dir: game.install_dir.clone()?,
+            steam_root: None,
+            config: None,
+            cell_id: 0,
+        }))
     }
 
     pub fn cloud_running(&self) -> bool {
@@ -707,7 +745,7 @@ async fn run(
                 } else { Err("This account does not own the game".into()) };
                 emit(updates, ctx, Event::Verified(id, result));
             }
-            Command::Cloud { app_id, install_dir, config, mode } => {
+            Command::Cloud { app_id, install_dir, config, mode, keep_local, keep_cloud } => {
                 let target = cloud::Target {
                     app_id,
                     steam_id: account.steam_id,
@@ -716,9 +754,9 @@ async fn run(
                     config: Some(config),
                     cell_id,
                 };
-                let report = if owned.contains(&app_id) {
+                let mut report = if owned.contains(&app_id) {
                     tokio::select! {
-                        report = cloud::sync(&conn, &target, mode, &[], &[]) => report,
+                        report = cloud::sync(&conn, &target, mode, &keep_local, &keep_cloud) => report,
                         _ = wait_event(&mut events, emsg::CLIENT_LOGGED_OFF) => return Err(Failure::Disconnected),
                         remove_saved = &mut cancel => {
                             let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff::default());
@@ -728,6 +766,11 @@ async fn run(
                 } else {
                     model::CloudReport { app_id, errors: vec![(String::new(), "Game not owned by this account".into())], ..Default::default() }
                 };
+                if mode != cloud::Mode::Check {
+                    if let Err(error) = cloud::save_report(&target, &report) {
+                        report.errors.push((String::new(), format!("Could not save Cloud result: {error}")));
+                    }
+                }
                 emit(updates, ctx, Event::CloudReport(report));
             }
             },

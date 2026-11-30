@@ -13,6 +13,10 @@ mod launch;
 mod art;
 // ponytail: cloud lives in this package to exclude the old client; extract a shared crate if both copies need maintenance.
 mod cloud;
+#[path = "cloud/pending.rs"]
+mod pending_cloud;
+#[path = "cloud/steam_process.rs"]
+mod steam_process;
 mod store;
 #[path = "../../../crates/client/src/download.rs"]
 mod download;
@@ -36,6 +40,9 @@ enum View {
     Library,
     Installed,
 }
+
+#[derive(Clone, Copy)]
+enum Preflight { Check, Sync }
 
 impl View {
     fn games<'a>(self, installed: &'a [Game], owned: &'a [Game]) -> &'a [Game] {
@@ -64,11 +71,16 @@ struct App {
     root_stats: Vec<RootStat>,
     pending_remove: Option<u32>,
     pending_cloud_sync: Option<u32>,
+    cloud_choices: HashMap<(u64, u32, String), bool>,
+    pending_launch: Option<(u32, u64, Preflight)>,
+    post_sync: Option<(u32, u64)>,
+    post_queue: Vec<(u32, u64)>,
     remove_task: Option<Receiver<Result<(), String>>>,
     art_loaded: Option<u32>,
     art_texture: Option<TextureHandle>,
     art_task: Option<(u32, Receiver<Option<ColorImage>>)>,
     running: HashMap<u32, launch::Session>,
+    running_owner: HashMap<u32, u64>,
     last_session: HashMap<u32, Duration>,
     launch_fallback: Option<u32>,
 }
@@ -102,11 +114,16 @@ impl App {
             root_stats: Vec::new(),
             pending_remove: None,
             pending_cloud_sync: None,
+            cloud_choices: HashMap::new(),
+            pending_launch: None,
+            post_sync: None,
+            post_queue: Vec::new(),
             remove_task: None,
             art_loaded: None,
             art_texture: None,
             art_task: None,
             running: HashMap::new(),
+            running_owner: HashMap::new(),
             last_session: HashMap::new(),
             launch_fallback: None,
         };
@@ -329,12 +346,75 @@ impl App {
         for (id, duration, failed) in finished {
             self.running.remove(&id);
             self.last_session.insert(id, duration);
+            if let Some(owner) = self.running_owner.remove(&id) { self.post_queue.push((id, owner)); }
             if failed {
                 self.launch_fallback = Some(id);
                 self.problem = Some(format!("Game {id} exited with an error"));
             }
         }
         if !self.running.is_empty() { ctx.request_repaint_after(Duration::from_secs(1)); }
+    }
+
+    fn poll_cloud_launch(&mut self) {
+        if self.account.cloud_running() { return; }
+        if let Some((id, owner, phase)) = self.pending_launch.take() {
+            if self.account.active_id() != Some(owner) || !self.account.is_signed_in() { return; }
+            let Some(game) = self.installed.iter().find(|game| game.id == id).cloned() else { return; };
+            let Some(report) = self.account.cloud_report(id) else { return; };
+            if !report.errors.is_empty() || !report.conflicts.is_empty() {
+                self.problem = Some("Steam Cloud needs attention before launch".into());
+                return;
+            }
+            match phase {
+                Preflight::Check => {
+                    if self.account.cloud(&game, cloud::Mode::Sync) {
+                        self.pending_launch = Some((id, owner, Preflight::Sync));
+                    }
+                }
+                Preflight::Sync => {
+                    if report.pending_download != report.downloaded || report.pending_upload != report.uploaded {
+                        self.problem = Some("Steam Cloud sync did not finish; launch stopped".into());
+                    } else {
+                        self.start_direct(&game, Some(owner));
+                    }
+                }
+            }
+        } else if let Some((id, owner)) = self.post_sync.take() {
+            if self.account.active_id() == Some(owner)
+                && self.account.cloud_report(id).is_some_and(|report|
+                    report.errors.is_empty() && report.conflicts.is_empty() && report.pending_upload == report.uploaded)
+            {
+                if let Err(error) = pending_cloud::clear(owner, id) { self.problem = Some(error); }
+            }
+        }
+        if !self.account.cloud_running() && self.post_sync.is_none()
+            && let Some((id, owner)) = self.post_queue.pop()
+            && self.account.active_id() == Some(owner)
+            && self.account.is_signed_in()
+            && let Some(game) = self.installed.iter().find(|game| game.id == id)
+            && self.account.cloud(game, cloud::Mode::Upload)
+        {
+            self.post_sync = Some((id, owner));
+        }
+    }
+
+    fn start_direct(&mut self, game: &Game, owner: Option<u64>) {
+        if let Some(owner) = owner
+            && game.content.as_ref().and_then(|app| app.cloud.as_ref()).is_some()
+            && let Err(error) = pending_cloud::mark(owner, game.id)
+        {
+            self.problem = Some(format!("Could not record pending Cloud sync: {error}"));
+            return;
+        }
+        match launch::start(game) {
+            Ok(Some(session)) => {
+                self.running.insert(game.id, session);
+                if let Some(owner) = owner { self.running_owner.insert(game.id, owner); }
+                self.launch_fallback = None;
+            }
+            Ok(None) => { self.launch_fallback = None; },
+            Err(error) => { self.problem = Some(error); self.launch_fallback = Some(game.id); },
+        }
     }
 
     fn details_ui(&mut self, ui: &mut egui::Ui, game: &Game) {
@@ -383,7 +463,8 @@ impl App {
             }
             if self.account.is_signed_in() && game.content.as_ref().and_then(|app| app.cloud.as_ref()).is_some() {
                 ui.separator();
-                let cloud_ready = !self.account.cloud_running() && !self.account.installing();
+                let cloud_ready = !self.account.cloud_running() && !self.account.installing()
+                    && !self.running.contains_key(&game.id) && self.pending_launch.is_none();
                 if ui.add_enabled(cloud_ready, egui::Button::new(text("Проверить Steam Cloud", "Check Steam Cloud"))).clicked() {
                     self.account.cloud(game, cloud::Mode::Check);
                     self.pending_cloud_sync = None;
@@ -400,7 +481,44 @@ impl App {
                     for (_, error) in &report.errors {
                         ui.label(error);
                     }
-                    // ponytail: sync stays manual until launch lifecycle tracking can safely run it before and after play.
+                    for conflict in &report.conflicts {
+                        ui.separator();
+                        ui.label(&conflict.name);
+                        ui.label(format!("{}: {} B", text("Локально", "Local"), conflict.local_size));
+                        if conflict.local_time > 0 { ui.label(format!("Unix: {}", conflict.local_time)); }
+                        ui.label(format!("{}: {} B", text("В облаке", "Cloud"), conflict.cloud_size));
+                        if conflict.cloud_time > 0 { ui.label(format!("Unix: {}", conflict.cloud_time)); }
+                        if let Some(path) = self.account.cloud_local_path(game, &conflict.name) {
+                            ui.label(path.display().to_string());
+                        }
+                        let key = (self.account.active_id().unwrap_or(0), game.id, conflict.name.clone());
+                        if ui.add_enabled(cloud_ready, egui::Button::new(text("Сохранить локальную версию", "Keep local version"))).clicked() {
+                            self.cloud_choices.insert(key.clone(), true);
+                        }
+                        if ui.add_enabled(cloud_ready, egui::Button::new(text("Сохранить версию из облака", "Keep cloud version"))).clicked() {
+                            self.cloud_choices.insert(key.clone(), false);
+                        }
+                        if ui.button(text("Отложить решение", "Decide later")).clicked() {
+                            self.cloud_choices.remove(&key);
+                        }
+                        if let Some(local) = self.cloud_choices.get(&key) {
+                            ui.label(if *local { text("Выбрана локальная версия", "Local version selected") }
+                                else { text("Выбрана версия из облака", "Cloud version selected") });
+                        }
+                    }
+                    if !report.conflicts.is_empty() && cloud_ready
+                        && report.conflicts.iter().all(|conflict| self.cloud_choices.contains_key(&(
+                            self.account.active_id().unwrap_or(0), game.id, conflict.name.clone())))
+                        && ui.button(text("Применить выбор", "Apply choices")).clicked()
+                    {
+                        let owner = self.account.active_id().unwrap_or(0);
+                        let (local, remote): (Vec<_>, Vec<_>) = report.conflicts.iter()
+                            .partition(|conflict| self.cloud_choices.get(&(owner, game.id, conflict.name.clone())) == Some(&true));
+                        self.account.cloud_resolve(game, cloud::Mode::Sync,
+                            local.into_iter().map(|conflict| conflict.name.clone()).collect(),
+                            remote.into_iter().map(|conflict| conflict.name.clone()).collect());
+                        self.cloud_choices.retain(|(id, app, _), _| *id != owner || *app != game.id);
+                    }
                     if cloud_ready && report.errors.is_empty() && report.conflicts.is_empty() {
                         if self.pending_cloud_sync == Some(game.id) {
                             ui.label(format!("{}: {} / {}", text("Подтверди скачивание / отправку", "Confirm download / upload"), report.pending_download, report.pending_upload));
@@ -415,6 +533,13 @@ impl App {
                             self.pending_cloud_sync = Some(game.id);
                         }
                     }
+                }
+                if let Some(backups) = self.account.cloud_backups_dir(game)
+                    && backups.is_dir()
+                    && ui.button(text("Открыть копии сохранений", "Open save backups")).clicked()
+                    && let Err(error) = open::that_detached(backups)
+                {
+                    self.problem = Some(error.to_string());
                 }
             }
             if let Some(path) = &game.install_dir {
@@ -473,6 +598,7 @@ impl App {
                 ui.label(format!("{}: {}:{:02}", text("Последний сеанс", "Last session"), seconds / 60, seconds % 60));
             }
             let can_launch = !self.account.installing() && !self.running.contains_key(&game.id)
+                && !self.account.cloud_running() && self.pending_launch.is_none()
                 && game.install_dir.as_ref().is_some_and(|path| path.is_dir());
             let launch_label = if compatibility != launch::Status::Direct {
                 text("Запустить через Steam", "Launch through Steam")
@@ -480,10 +606,26 @@ impl App {
                 text("Запустить", "Launch")
             };
             if ui.add_enabled(can_launch, egui::Button::new(launch_label)).clicked() {
-                match launch::start(game) {
-                    Ok(Some(session)) => { self.running.insert(game.id, session); self.launch_fallback = None; },
-                    Ok(None) => { self.launch_fallback = None; },
-                    Err(error) => { self.problem = Some(error); self.launch_fallback = Some(game.id); },
+                if compatibility == launch::Status::Direct
+                    && self.account.is_signed_in()
+                    && game.content.as_ref().and_then(|app| app.cloud.as_ref()).is_some()
+                {
+                    if self.account.cloud(game, cloud::Mode::Check) {
+                        self.pending_launch = self.account.active_id().map(|owner| (game.id, owner, Preflight::Check));
+                    }
+                } else if compatibility == launch::Status::Direct {
+                    self.start_direct(game, self.account.active_id());
+                } else if let Err(error) = launch::start_steam(game.id) {
+                    self.problem = Some(error);
+                }
+            }
+            if let Some(owner) = self.account.active_id()
+                && pending_cloud::exists(owner, game.id)
+                && !self.running.contains_key(&game.id)
+            {
+                ui.label(text("Ожидается отправка сохранений в Steam Cloud", "Save upload to Steam Cloud is pending"));
+                if ui.add_enabled(self.account.is_signed_in() && !self.account.cloud_running() && self.pending_launch.is_none(), egui::Button::new(text("Повторить отправку", "Retry upload"))).clicked() {
+                    if self.account.cloud(game, cloud::Mode::Upload) { self.post_sync = Some((game.id, owner)); }
                 }
             }
             if self.launch_fallback == Some(game.id)
@@ -563,6 +705,7 @@ impl eframe::App for App {
         if self.account.poll(ui.ctx()) {
             self.set_view(if self.account.has_library() { View::Library } else { View::Installed });
         }
+        self.poll_cloud_launch();
         if self.favorite_owner != self.account.active_id() {
             self.favorite_owner = self.account.active_id();
             self.favorite_ids = self.favorite_owner.map(favorites::load).unwrap_or_default();

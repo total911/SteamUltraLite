@@ -57,6 +57,13 @@ pub fn copy_private(src: &Path, dst: &Path) -> io::Result<()> {
     output.sync_all()
 }
 
+pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    prepare_parent(path)?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    output.write_all(bytes)?;
+    output.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +79,12 @@ mod tests {
         copy_private(&snapshot, &backup).unwrap();
         assert!(copy_private(&snapshot, &backup).is_err());
         assert_eq!(std::fs::read(&backup).unwrap(), b"second");
+        write_private(&snapshot, b"changed").unwrap();
+        std::fs::copy(&backup, &snapshot).unwrap();
+        assert_eq!(std::fs::read(&snapshot).unwrap(), b"second");
+        let cloud_backup = root.path().join("backup/remote.cloud");
+        write_new_private(&cloud_backup, b"cloud version").unwrap();
+        assert!(write_new_private(&cloud_backup, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&cloud_backup).unwrap(), b"cloud version");
     }
 }

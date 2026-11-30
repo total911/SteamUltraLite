@@ -537,6 +537,13 @@ fn snapshot_path(t: &Target) -> PathBuf {
     crate::store::config_dir().join("cloud").join(t.account().to_string()).join(format!("{}.json", t.app_id))
 }
 
+pub fn save_report(t: &Target, report: &CloudReport) -> Result<(), String> {
+    let path = crate::store::config_dir().join("cloud-reports")
+        .join(t.steam_id.to_string()).join(format!("{}.json", t.app_id));
+    let data = serde_json::to_vec_pretty(report).map_err(|error| error.to_string())?;
+    crate::store::write_private(&path, &data).map_err(|error| error.to_string())
+}
+
 fn load_snapshot(t: &Target) -> Snapshot {
     let snap: Snapshot = std::fs::read_to_string(snapshot_path(t)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     // Older records may hold `dir//file` names (see `rule_dir`); the clean
@@ -564,11 +571,10 @@ fn clean_name(name: &str) -> String {
     out
 }
 
-fn save_snapshot(t: &Target, s: &Snapshot) {
+fn save_snapshot(t: &Target, s: &Snapshot) -> Result<(), String> {
     let p = snapshot_path(t);
-    if let Ok(text) = serde_json::to_string_pretty(s) {
-        let _ = crate::store::write_private(&p, text.as_bytes());
-    }
+    let text = serde_json::to_vec_pretty(s).map_err(|error| error.to_string())?;
+    crate::store::write_private(&p, &text).map_err(|error| error.to_string())
 }
 
 /// Copy a local file aside before it's replaced. Kept per app and time.
@@ -584,6 +590,12 @@ fn backup(t: &Target, name: &str, path: &Path, stamp: u64) -> Result<(), String>
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
     let dir = backups_dir(t).join(stamp.to_string());
     crate::store::copy_private(path, &dir.join(safe)).map_err(|e| e.to_string())
+}
+
+fn backup_cloud(t: &Target, name: &str, data: &[u8], stamp: u64) -> Result<(), String> {
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+    let path = backups_dir(t).join(stamp.to_string()).join(format!("{safe}.cloud"));
+    crate::store::write_new_private(&path, data).map_err(|error| error.to_string())
 }
 
 pub fn backups_dir(t: &Target) -> PathBuf {
@@ -622,6 +634,10 @@ fn decide(local: Option<&str>, remote: Option<&str>, last: Option<&str>) -> Plan
         },
         (None, None) => Plan::Skip,
     }
+}
+
+fn ready_to_apply(report: &CloudReport) -> bool {
+    report.conflicts.is_empty() && report.errors.is_empty()
 }
 
 fn read_local(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -693,8 +709,9 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
         }
     }
     let mut snap = load_snapshot(t);
-    let stamp = now();
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos() as u64).unwrap_or(0);
     let mut uploads: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+    let mut planned = Vec::new();
 
     for (name, path) in &local {
         let data = match read_local(path) {
@@ -707,6 +724,7 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
         let local_sha = data.as_deref().map(|d| hex(&sha1(d)));
         let r = remote.get(name);
         let mut plan = decide(local_sha.as_deref(), r.map(|r| r.sha.as_str()), snap.files.get(name).map(|s| s.as_str()));
+        let keep_local_conflict = plan == Plan::Conflict && keep_local.contains(name);
         if plan == Plan::Conflict {
             if keep_local.contains(name) {
                 plan = Plan::Upload;
@@ -717,27 +735,47 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
         if plan == Plan::Download { report.pending_download += 1; }
         if plan == Plan::Upload { report.pending_upload += 1; }
         match plan {
-            Plan::Same => {
-                report.up_to_date += 1;
-                if let Some(sha) = local_sha {
-                    snap.files.insert(name.clone(), sha);
-                }
-            }
-            Plan::Skip => {}
             Plan::Conflict => {
                 let r = r.expect("conflict needs a cloud file");
                 report.conflicts.push(CloudConflict { name: name.clone(), local_time: mtime(path), cloud_time: r.time, local_size: data.as_ref().map(|d| d.len() as u64).unwrap_or(0), cloud_size: r.size });
             }
-            Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => match download(conn, t, r.map(|r| r.raw.as_str()).unwrap_or(name), path, stamp).await {
+            Plan::Same => report.up_to_date += 1,
+            _ => {}
+        }
+        planned.push((name.clone(), path.clone(), data, local_sha, plan, keep_local_conflict));
+    }
+    // Never modify any save while a conflict or local read error remains unresolved.
+    if mode != Mode::Check && !ready_to_apply(&report) {
+        report.finished = now();
+        return report;
+    }
+    for (name, path, data, local_sha, plan, keep_local_conflict) in planned {
+        let r = remote.get(&name);
+        match plan {
+            Plan::Same => {
+                if let Some(sha) = local_sha { snap.files.insert(name, sha); }
+            }
+            Plan::Skip | Plan::Conflict => {}
+            Plan::Download if matches!(mode, Mode::Download | Mode::Sync) => match download(conn, t, r.map(|r| r.raw.as_str()).unwrap_or(&name), &path, stamp).await {
                 Ok(sha) => {
                     report.downloaded += 1;
-                    snap.files.insert(name.clone(), sha);
+                    snap.files.insert(name, sha);
                 }
-                Err(e) => report.errors.push((name.clone(), e)),
+                Err(e) => report.errors.push((name, e)),
             },
             Plan::Upload if matches!(mode, Mode::Upload | Mode::Sync) => {
                 if let Some(d) = data {
-                    uploads.push((name.clone(), path.clone(), d));
+                    if keep_local_conflict {
+                        let Some(remote_file) = r else { continue; };
+                        match fetch_cloud(conn, t, &remote_file.raw).await.and_then(|(bytes, sha, _)| {
+                            if hex(&sha) != remote_file.sha { return Err("Cloud file changed during conflict resolution".into()); }
+                            backup_cloud(t, &name, &bytes, stamp)
+                        }) {
+                            Ok(()) => {}
+                            Err(error) => { report.errors.push((name, error)); continue; }
+                        }
+                    }
+                    uploads.push((name, path, d));
                 }
             }
             // Check mode, or the other direction: just count.
@@ -756,7 +794,9 @@ pub async fn sync(conn: &Connection, t: &Target, mode: Mode, keep_local: &[Strin
         }
     }
     if mode != Mode::Check {
-        save_snapshot(t, &snap);
+        if let Err(error) = save_snapshot(t, &snap) {
+            report.errors.push((String::new(), format!("Could not save Cloud sync state: {error}")));
+        }
     }
     report.finished = now();
     report
@@ -770,6 +810,32 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
     if expected != path {
         return Err("Cloud file target path mismatch".into());
     }
+    let (data, sha, cloud_time) = fetch_cloud(conn, t, name).await?;
+    backup(t, name, path, stamp)?;
+    let verified = prepare_parent_under_root(&base, &segs)?;
+    let tmp = cloud_tmp_path(&verified);
+    if let Ok(m) = std::fs::symlink_metadata(&tmp)
+        && (is_symlink_or_reparse(&m) || m.is_dir())
+    {
+        return Err("refusing symlink temporary cloud file".into());
+    }
+    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+    if let Ok(m) = std::fs::symlink_metadata(&verified)
+        && (is_symlink_or_reparse(&m) || m.is_dir())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("refusing symlink cloud target".into());
+    }
+    std::fs::rename(&tmp, &verified).map_err(|e| e.to_string())?;
+    if cloud_time > 0 {
+        if let Ok(f) = std::fs::File::options().write(true).open(&verified) {
+            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(cloud_time));
+        }
+    }
+    Ok(hex(&sha))
+}
+
+async fn fetch_cloud(conn: &Connection, t: &Target, name: &str) -> Result<(Vec<u8>, Vec<u8>, u64), String> {
     let r: CCloudClientFileDownloadResponse = conn
         .call("Cloud.ClientFileDownload#1", &CCloudClientFileDownloadRequest { appid: Some(t.app_id), filename: Some(name.to_string()), ..Default::default() })
         .await
@@ -794,28 +860,7 @@ async fn download(conn: &Connection, t: &Target, name: &str, path: &Path, stamp:
     }
     let raw = resp.bytes().await.map_err(|e| e.without_url().to_string())?.to_vec();
     let (data, sha) = verify_cloud_download_bytes(&r, raw)?;
-    backup(t, name, path, stamp)?;
-    let verified = prepare_parent_under_root(&base, &segs)?;
-    let tmp = cloud_tmp_path(&verified);
-    if let Ok(m) = std::fs::symlink_metadata(&tmp)
-        && (is_symlink_or_reparse(&m) || m.is_dir())
-    {
-        return Err("refusing symlink temporary cloud file".into());
-    }
-    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-    if let Ok(m) = std::fs::symlink_metadata(&verified)
-        && (is_symlink_or_reparse(&m) || m.is_dir())
-    {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("refusing symlink cloud target".into());
-    }
-    std::fs::rename(&tmp, &verified).map_err(|e| e.to_string())?;
-    if r.time_stamp() > 0 {
-        if let Ok(f) = std::fs::File::options().write(true).open(&verified) {
-            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(r.time_stamp()));
-        }
-    }
-    Ok(hex(&sha))
+    Ok((data, sha, r.time_stamp()))
 }
 
 /// Send changed files up in one batch. Returns (name, sha) of each sent file.
@@ -1137,6 +1182,17 @@ mod tests {
         assert_eq!(decide(Some("b"), Some("c"), Some("a")), Plan::Conflict);
         assert_eq!(decide(Some("b"), Some("c"), None), Plan::Conflict);
         assert_eq!(decide(Some("a"), Some("a"), None), Plan::Same);
+    }
+
+    #[test]
+    fn unresolved_conflict_or_read_error_blocks_the_whole_sync() {
+        let mut report = CloudReport { pending_download: 1, pending_upload: 1, ..Default::default() };
+        assert!(ready_to_apply(&report));
+        report.conflicts.push(CloudConflict { name: "save.dat".into(), ..Default::default() });
+        assert!(!ready_to_apply(&report));
+        report.conflicts.clear();
+        report.errors.push(("save.dat".into(), "unreadable".into()));
+        assert!(!ready_to_apply(&report));
     }
 
     #[test]
