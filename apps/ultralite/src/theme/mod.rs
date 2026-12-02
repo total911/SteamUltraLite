@@ -131,7 +131,6 @@ pub enum Icon {
 }
 
 pub struct Icons {
-    small: [egui::TextureHandle; 6],
     large: [egui::TextureHandle; 6],
 }
 
@@ -145,13 +144,6 @@ impl Icons {
             Icon::Properties,
             Icon::Settings,
         ];
-        let small = std::array::from_fn(|index| {
-            ctx.load_texture(
-                format!("retro-{}-16", index),
-                icon_image(kinds[index], 16),
-                egui::TextureOptions::NEAREST,
-            )
-        });
         let large = std::array::from_fn(|index| {
             ctx.load_texture(
                 format!("retro-{}-32", index),
@@ -159,27 +151,137 @@ impl Icons {
                 egui::TextureOptions::NEAREST,
             )
         });
-        Self { small, large }
+        Self { large }
     }
 
-    pub fn small(&self, icon: Icon) -> &egui::TextureHandle {
-        &self.small[icon as usize]
-    }
     pub fn large(&self, icon: Icon) -> &egui::TextureHandle {
         &self.large[icon as usize]
     }
 }
 
-pub fn toolbar_button(
+pub fn menu_item(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.add(egui::Button::new(text).frame(false))
+}
+
+pub fn enabled_menu_item(
     ui: &mut egui::Ui,
-    label: &str,
-    icon: &egui::TextureHandle,
     enabled: bool,
+    text: impl Into<egui::WidgetText>,
 ) -> egui::Response {
-    let image = egui::Image::new((icon.id(), egui::vec2(16.0, 16.0)));
-    let response = ui.add_enabled(enabled, egui::Button::image_and_text(image, label));
-    bevel(ui, response.rect, !response.is_pointer_button_down_on());
+    ui.add_enabled(enabled, egui::Button::new(text).frame(false))
+}
+
+pub fn toolbar_button(ui: &mut egui::Ui, label: &str, icon: Icon, enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(72.0, 72.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    ui.painter().rect_filled(
+        rect,
+        0.0,
+        if enabled && response.hovered() {
+            WHITE
+        } else {
+            GRAY
+        },
+    );
+    bevel(ui, rect, !response.is_pointer_button_down_on());
+    draw_toolbar_icon(
+        ui,
+        icon,
+        egui::pos2(rect.center().x, rect.top() + 23.0),
+        enabled,
+    );
+    ui.painter().text(
+        egui::pos2(rect.center().x, rect.bottom() - 13.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.0),
+        if enabled { DARK } else { EDGE },
+    );
     response
+}
+
+fn draw_toolbar_icon(ui: &egui::Ui, icon: Icon, center: egui::Pos2, enabled: bool) {
+    let color = if enabled { DARK } else { EDGE };
+    let stroke = Stroke::new(1.5, color);
+    let p = ui.painter();
+    let at = |x: f32, y: f32| center + egui::vec2(x, y);
+    match icon {
+        Icon::Play => {
+            p.circle_stroke(center, 8.0, stroke);
+            p.add(egui::Shape::convex_polygon(
+                vec![at(-2.0, -4.0), at(-2.0, 4.0), at(4.0, 0.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Install => {
+            p.line_segment([at(0.0, -8.0), at(0.0, 2.0)], stroke);
+            p.line_segment([at(-4.0, -2.0), at(0.0, 2.0)], stroke);
+            p.line_segment([at(4.0, -2.0), at(0.0, 2.0)], stroke);
+            p.line_segment([at(-7.0, 5.0), at(-7.0, 8.0)], stroke);
+            p.line_segment([at(-7.0, 8.0), at(7.0, 8.0)], stroke);
+            p.line_segment([at(7.0, 8.0), at(7.0, 5.0)], stroke);
+        }
+        Icon::Update => {
+            for (start, end) in [(0.15, 2.9), (3.3, 6.05)] {
+                let points = (0..=12)
+                    .map(|i| {
+                        let angle: f32 = start + (end - start) * i as f32 / 12.0;
+                        at(7.0 * angle.cos(), 7.0 * angle.sin())
+                    })
+                    .collect();
+                p.add(egui::Shape::line(points, stroke));
+            }
+            p.line_segment([at(-7.0, 1.0), at(-7.0, -3.0)], stroke);
+            p.line_segment([at(-7.0, 1.0), at(-3.0, 1.0)], stroke);
+            p.line_segment([at(7.0, -1.0), at(7.0, 3.0)], stroke);
+            p.line_segment([at(7.0, -1.0), at(3.0, -1.0)], stroke);
+        }
+        Icon::Remove => {
+            p.line_segment([at(-7.0, -5.0), at(7.0, -5.0)], stroke);
+            p.line_segment([at(-3.0, -8.0), at(3.0, -8.0)], stroke);
+            p.line_segment([at(-3.0, -8.0), at(-3.0, -5.0)], stroke);
+            p.line_segment([at(3.0, -8.0), at(3.0, -5.0)], stroke);
+            p.add(egui::Shape::closed_line(
+                vec![at(-5.0, -3.0), at(-4.0, 8.0), at(4.0, 8.0), at(5.0, -3.0)],
+                stroke,
+            ));
+            p.line_segment([at(-2.0, 0.0), at(-2.0, 5.0)], stroke);
+            p.line_segment([at(2.0, 0.0), at(2.0, 5.0)], stroke);
+        }
+        Icon::Settings => {
+            let points = (0..32)
+                .map(|i| {
+                    let angle = std::f32::consts::TAU * i as f32 / 32.0;
+                    let radius = if i % 4 == 0 || i % 4 == 1 { 9.0 } else { 7.0 };
+                    at(radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            p.add(egui::Shape::closed_line(points, stroke));
+            p.circle_stroke(center, 3.0, stroke);
+        }
+        Icon::Properties => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    at(-6.0, -8.0),
+                    at(4.0, -8.0),
+                    at(6.0, -6.0),
+                    at(6.0, 8.0),
+                    at(-6.0, 8.0),
+                ],
+                stroke,
+            ));
+            for y in [-3.0, 0.0, 3.0] {
+                p.line_segment([at(-3.0, y), at(3.0, y)], stroke);
+            }
+        }
+    }
 }
 
 fn icon_image(icon: Icon, size: usize) -> egui::ColorImage {
@@ -188,7 +290,7 @@ fn icon_image(icon: Icon, size: usize) -> egui::ColorImage {
         for x in 0..size {
             if icon_pixel(icon, (x * 16 / size) as i32, (y * 16 / size) as i32) {
                 let at = (y * size + x) * 4;
-                rgba[at..at + 4].copy_from_slice(&[0, 0, 128, 255]);
+                rgba[at..at + 4].copy_from_slice(&[0, 0, 0, 255]);
             }
         }
     }
@@ -196,39 +298,42 @@ fn icon_image(icon: Icon, size: usize) -> egui::ColorImage {
 }
 
 fn icon_pixel(icon: Icon, x: i32, y: i32) -> bool {
+    let dx = x - 7;
+    let dy = y - 7;
+    let distance = dx * dx + dy * dy;
     match icon {
-        Icon::Play => (3..=12).contains(&x) && (y - 7).abs() <= 12 - x,
+        Icon::Play => {
+            (distance >= 28 && distance <= 45) || ((5..=10).contains(&x) && (y - 7).abs() <= 10 - x)
+        }
         Icon::Install => {
-            (x == 7 || x == 8) && (2..=9).contains(&y)
-                || (6..=10).contains(&y) && (x - 7).abs() <= y - 6
-                || y == 13 && (3..=12).contains(&x)
+            ((x == 7 || x == 8) && (2..=8).contains(&y))
+                || ((5..=9).contains(&y) && (x - 7).abs() == y - 5)
+                || (y == 12 && (3..=12).contains(&x))
+                || (y == 11 && (x == 3 || x == 12))
         }
         Icon::Update => {
-            ((x - 7).pow(2) + (y - 7).pow(2) >= 20
-                && (x - 7).pow(2) + (y - 7).pow(2) <= 42
-                && x >= 2
-                && y >= 2)
-                || (x >= 9 && x <= 13 && y == 2)
-                || (x == 13 && (2..=6).contains(&y))
+            (distance >= 22 && distance <= 38 && !(x >= 9 && y <= 5))
+                || (y == 3 && (9..=13).contains(&x))
+                || (x == 13 && (3..=7).contains(&y))
         }
         Icon::Remove => {
-            (2..=13).contains(&x)
-                && (2..=13).contains(&y)
-                && ((x - y).abs() <= 1 || (x + y - 15).abs() <= 1)
+            (y == 3 && (3..=12).contains(&x))
+                || (y == 2 && (6..=9).contains(&x))
+                || ((4..=11).contains(&y) && (x == 4 || x == 11))
+                || (y == 12 && (5..=10).contains(&x))
+                || ((6..=9).contains(&y) && (x == 6 || x == 9))
         }
         Icon::Properties => {
-            (3..=12).contains(&x)
-                && (2..=13).contains(&y)
-                && (x == 3
-                    || x == 12
-                    || y == 2
-                    || y == 13
-                    || ((y == 6 || y == 9) && (5..=10).contains(&x)))
+            ((2..=13).contains(&y) && (x == 3 || x == 12))
+                || ((3..=12).contains(&x) && (y == 2 || y == 13))
+                || ((5..=10).contains(&x) && (y == 6 || y == 9))
         }
         Icon::Settings => {
-            (x - 7).abs() <= 3 && (y - 7).abs() <= 3 && ((x - 7).abs() == 3 || (y - 7).abs() == 3)
-                || ((x == 7 || x == 8) && (1..=13).contains(&y))
-                || ((y == 7 || y == 8) && (1..=13).contains(&x))
+            (distance >= 9 && distance <= 22)
+                || ((x == 7 || x == 8) && (1..=13).contains(&y) && distance >= 20)
+                || ((y == 7 || y == 8) && (1..=13).contains(&x) && distance >= 20)
+                || ((x - y).abs() <= 1 && (x <= 3 || x >= 11) && distance >= 20)
+                || ((x + y - 14).abs() <= 1 && (x <= 3 || x >= 11) && distance >= 20)
         }
     }
 }
@@ -240,7 +345,7 @@ mod tests {
     fn theme_renders_cyrillic_at_supported_dpi_scales() {
         let ctx = egui::Context::default();
         apply(&ctx);
-        let icons = Icons::new(&ctx);
+
         for scale in [1.0, 1.25, 1.5, 2.0] {
             ctx.set_pixels_per_point(scale);
             let input = egui::RawInput {
@@ -252,7 +357,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    toolbar_button(ui, "Установить", icons.small(Icon::Install), true);
+                    toolbar_button(ui, "Установить", Icon::Install, true);
                     sunken(ui, |ui| {
                         ui.label("Библиотека Steam");
                     });

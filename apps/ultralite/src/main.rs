@@ -62,7 +62,6 @@ enum GameAction {
     Update,
     Verify,
     Remove,
-    Properties,
 }
 
 impl GameAction {
@@ -72,7 +71,6 @@ impl GameAction {
             Self::Install => theme::Icon::Install,
             Self::Update | Self::Verify => theme::Icon::Update,
             Self::Remove => theme::Icon::Remove,
-            Self::Properties => theme::Icon::Properties,
         }
     }
 
@@ -88,8 +86,6 @@ impl GameAction {
             (Self::Verify, false) => "Verify files",
             (Self::Remove, true) => "Удалить",
             (Self::Remove, false) => "Remove",
-            (Self::Properties, true) => "Свойства",
-            (Self::Properties, false) => "Properties",
         }
     }
 }
@@ -139,7 +135,6 @@ struct App {
     show_account: bool,
     show_about: bool,
     show_compat: bool,
-    show_properties: bool,
     show_cloud_report: bool,
     icons: theme::Icons,
     running: HashMap<u32, launch::Session>,
@@ -192,7 +187,6 @@ impl App {
             show_account: false,
             show_about: false,
             show_compat: false,
-            show_properties: false,
             show_cloud_report: true,
             icons: theme::Icons::new(ctx),
             running: HashMap::new(),
@@ -307,12 +301,25 @@ impl App {
             SortOrder::Name => {
                 visible.sort_by_key(|index| !self.favorite_ids.contains(&games[*index].id))
             }
-            SortOrder::Playtime => visible.sort_by_key(|index| {
-                (
-                    !self.favorite_ids.contains(&games[*index].id),
-                    std::cmp::Reverse(games[*index].playtime_minutes.unwrap_or(0)),
-                )
-            }),
+            SortOrder::Playtime => {
+                let owned_times: HashMap<_, _> = self
+                    .account
+                    .games()
+                    .iter()
+                    .filter_map(|game| Some((game.id, game.playtime_minutes?)))
+                    .collect();
+                visible.sort_by_key(|index| {
+                    (
+                        !self.favorite_ids.contains(&games[*index].id),
+                        std::cmp::Reverse(
+                            games[*index]
+                                .playtime_minutes
+                                .or_else(|| owned_times.get(&games[*index].id).copied())
+                                .unwrap_or(0),
+                        ),
+                    )
+                });
+            }
         }
         self.visible = visible;
     }
@@ -414,7 +421,6 @@ impl App {
                     && !self.account.installing()
                     && !self.running.contains_key(&game.id)
             }
-            GameAction::Properties => true,
         }
     }
 
@@ -453,7 +459,6 @@ impl App {
             GameAction::Update => self.account.update(game, self.russian),
             GameAction::Verify => self.account.verify(game),
             GameAction::Remove => self.pending_remove = Some(game.id),
-            GameAction::Properties => self.show_properties = true,
         }
     }
 
@@ -742,66 +747,71 @@ impl App {
         let russian = self.russian;
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
         let unknown = text("Нет данных", "Unknown");
-        self.art_ui(ui, game.id);
-        ui.heading(&game.name);
-        if let Some(owner) = self.favorite_owner {
-            let is_favorite = self.favorite_ids.contains(&game.id);
-            let label = if is_favorite {
-                text("Убрать из избранного", "Remove from favorites")
-            } else {
-                text("В избранное", "Add to favorites")
-            };
-            if theme::button(ui, label).clicked() {
-                let mut updated = self.favorite_ids.clone();
-                if !updated.insert(game.id) {
-                    updated.remove(&game.id);
+        ui.horizontal_top(|ui| {
+            self.art_ui(ui, game.id);
+            ui.vertical(|ui| {
+                ui.heading(&game.name);
+                if let Some(owner) = self.favorite_owner {
+                    let is_favorite = self.favorite_ids.contains(&game.id);
+                    let label = if is_favorite {
+                        text("Убрать из избранного", "Remove from favorites")
+                    } else {
+                        text("В избранное", "Add to favorites")
+                    };
+                    if theme::button(ui, label).clicked() {
+                        let mut updated = self.favorite_ids.clone();
+                        if !updated.insert(game.id) {
+                            updated.remove(&game.id);
+                        }
+                        if favorites::save(owner, &updated).is_ok() {
+                            self.favorite_ids = updated;
+                            self.refresh_visible();
+                        } else {
+                            self.problem = Some(
+                                text("Не удалось сохранить избранное", "Could not save favorites")
+                                    .into(),
+                            );
+                        }
+                    }
                 }
-                if favorites::save(owner, &updated).is_ok() {
-                    self.favorite_ids = updated;
-                    self.refresh_visible();
-                } else {
-                    self.problem = Some(
-                        text("Не удалось сохранить избранное", "Could not save favorites").into(),
-                    );
+                ui.separator();
+                ui.label(format!(
+                    "{}: {}",
+                    text("Разработчик", "Developer"),
+                    game.developer.as_deref().unwrap_or(unknown)
+                ));
+                ui.label(format!(
+                    "{}: {}",
+                    text("Издатель", "Publisher"),
+                    game.publisher.as_deref().unwrap_or(unknown)
+                ));
+                ui.label(format!("Steam AppID: {}", game.id));
+                let availability = |value: Option<bool>| match value {
+                    Some(true) => text("Есть", "Available"),
+                    Some(false) => text("Нет", "None"),
+                    None => unknown,
+                };
+                ui.label(format!(
+                    "{}: {}",
+                    text("Достижения", "Achievements"),
+                    availability(game.achievements)
+                ));
+                ui.label(format!(
+                    "{}: {}",
+                    text("Карточки Steam", "Steam Trading Cards"),
+                    availability(game.cards)
+                ));
+                if game.cloud_cached
+                    || game
+                        .content
+                        .as_ref()
+                        .and_then(|app| app.cloud.as_ref())
+                        .is_some()
+                {
+                    ui.label(text("Steam Cloud: есть", "Steam Cloud: available"));
                 }
-            }
-        }
-        ui.separator();
-        ui.label(format!(
-            "{}: {}",
-            text("Разработчик", "Developer"),
-            game.developer.as_deref().unwrap_or(unknown)
-        ));
-        ui.label(format!(
-            "{}: {}",
-            text("Издатель", "Publisher"),
-            game.publisher.as_deref().unwrap_or(unknown)
-        ));
-        ui.label(format!("Steam AppID: {}", game.id));
-        let availability = |value: Option<bool>| match value {
-            Some(true) => text("Есть", "Available"),
-            Some(false) => text("Нет", "None"),
-            None => unknown,
-        };
-        ui.label(format!(
-            "{}: {}",
-            text("Достижения", "Achievements"),
-            availability(game.achievements)
-        ));
-        ui.label(format!(
-            "{}: {}",
-            text("Карточки Steam", "Steam Trading Cards"),
-            availability(game.cards)
-        ));
-        if game.cloud_cached
-            || game
-                .content
-                .as_ref()
-                .and_then(|app| app.cloud.as_ref())
-                .is_some()
-        {
-            ui.label(text("Steam Cloud: есть", "Steam Cloud: available"));
-        }
+            });
+        });
         if self.view == View::Installed {
             if let Some(minutes) = game.playtime_minutes {
                 ui.label(if russian {
@@ -1353,49 +1363,57 @@ impl eframe::App for App {
         let menu_game = self.selected_game();
         let mut menu_action = None;
         CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.scope(|ui| {
+                let widgets = &mut ui.style_mut().visuals.widgets;
+                widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                widgets.active.bg_stroke = egui::Stroke::NONE;
+                ui.horizontal(|ui| {
                 ui.menu_button(text("Файл", "File"), |ui| {
-                    if theme::button(ui, text("Добавить библиотеку…", "Add library…")).clicked() {
+                    if theme::menu_item(ui, text("Добавить библиотеку…", "Add library…")).clicked() {
                         self.add_folder(ui.ctx());
                         ui.close();
                     }
-                    if theme::button(ui, text("Обновить список", "Refresh list")).clicked() {
+                    if theme::menu_item(ui, text("Обновить список", "Refresh list")).clicked() {
                         self.scan(ui.ctx());
                         ui.close();
                     }
-                    if theme::button(ui, text("Настройки", "Settings")).clicked() {
+                    if theme::menu_item(ui, text("Настройки", "Settings")).clicked() {
                         self.show_settings = true;
                         ui.close();
                     }
-                    if theme::button(ui, text("Выход", "Exit")).clicked() {
+                    if theme::menu_item(ui, text("Выход", "Exit")).clicked() {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
                 ui.menu_button(text("Вид", "View"), |ui| {
-                    if theme::enabled_button(ui, self.account.has_library(), text("Библиотека Steam", "Steam library")).clicked() {
+                    if theme::enabled_menu_item(ui, self.account.has_library(), text("Библиотека Steam", "Steam library")).clicked() {
                         self.set_view(View::Library);
                         ui.close();
                     }
-                    if theme::button(ui, text("Установленные", "Installed")).clicked() {
+                    if theme::menu_item(ui, text("Установленные", "Installed")).clicked() {
                         self.set_view(View::Installed);
                         ui.close();
                     }
-                    if ui.checkbox(&mut self.favorites_only, text("Только избранное", "Favorites only")).changed() {
+                    if theme::menu_item(ui, format!("{} {}", if self.favorites_only { "✓" } else { " " }, text("Только избранное", "Favorites only"))).clicked() {
+                        self.favorites_only = !self.favorites_only;
                         self.refresh_visible();
                     }
                     ui.separator();
-                    if ui.radio_value(&mut self.sort_order, SortOrder::Name, text("По названию", "Sort by title")).changed() {
+                    if theme::menu_item(ui, format!("{} {}", if self.sort_order == SortOrder::Name { "✓" } else { " " }, text("По названию", "Sort by title"))).clicked() {
+                        self.sort_order = SortOrder::Name;
                         self.refresh_visible();
                     }
-                    if ui.radio_value(&mut self.sort_order, SortOrder::Playtime, text("По времени игры", "Sort by playtime")).changed() {
+                    if theme::menu_item(ui, format!("{} {}", if self.sort_order == SortOrder::Playtime { "✓" } else { " " }, text("По времени игры", "Sort by playtime"))).clicked() {
+                        self.sort_order = SortOrder::Playtime;
                         self.refresh_visible();
                     }
                 });
                 ui.menu_button(text("Игры", "Games"), |ui| {
                     for action in [GameAction::Play, GameAction::Install, GameAction::Update,
-                        GameAction::Verify, GameAction::Remove, GameAction::Properties] {
+                        GameAction::Verify, GameAction::Remove] {
                         let enabled = menu_game.as_ref().is_some_and(|game| self.can_action(action, game));
-                        if theme::enabled_button(ui, enabled, action.label(russian)).clicked() {
+                        if theme::enabled_menu_item(ui, enabled, action.label(russian)).clicked() {
                             menu_action = Some(action);
                             ui.close();
                         }
@@ -1408,14 +1426,14 @@ impl eframe::App for App {
                             ui.label(text("Нет сохранённых входов", "No saved sign-ins"));
                         }
                         for (id, name) in accounts {
-                            if theme::enabled_button(ui, !self.account.installing() && !self.account.cloud_running(), name).clicked() {
+                            if theme::enabled_menu_item(ui, !self.account.installing() && !self.account.cloud_running(), name).clicked() {
                                 self.account.select_saved(id, ui.ctx());
                                 self.show_account = true;
                                 ui.close();
                             }
                         }
                         ui.separator();
-                        if theme::enabled_button(ui, self.account.is_signed_in(), text("Выйти из аккаунта", "Sign out")).clicked() {
+                        if theme::enabled_menu_item(ui, self.account.is_signed_in(), text("Выйти из аккаунта", "Sign out")).clicked() {
                             self.account.sign_out();
                             self.show_account = false;
                             ui.close();
@@ -1423,12 +1441,12 @@ impl eframe::App for App {
                     });
                     ui.menu_button(text("Добавить аккаунт", "Add account"), |ui| {
                         let ready = !self.account.installing() && !self.account.cloud_running();
-                        if theme::enabled_button(ui, ready, text("Войти по QR", "Sign in with QR")).clicked() {
+                        if theme::enabled_menu_item(ui, ready, text("Войти по QR", "Sign in with QR")).clicked() {
                             self.account.add_account_qr(ui.ctx());
                             self.show_account = true;
                             ui.close();
                         }
-                        if theme::enabled_button(ui, ready, text("Логин и пароль…", "Login and password…")).clicked() {
+                        if theme::enabled_menu_item(ui, ready, text("Логин и пароль…", "Login and password…")).clicked() {
                             self.account.other_sign_in();
                             self.show_account = true;
                             ui.close();
@@ -1436,26 +1454,27 @@ impl eframe::App for App {
                     });
                 });
                 ui.menu_button(text("Справка", "Help"), |ui| {
-                    if theme::button(ui, text("Совместимость игр", "Game compatibility")).clicked() {
+                    if theme::menu_item(ui, text("Совместимость игр", "Game compatibility")).clicked() {
                         self.show_compat = true;
                         ui.close();
                     }
-                    if theme::button(ui, text("О программе", "About")).clicked() {
+                    if theme::menu_item(ui, text("О программе", "About")).clicked() {
                         self.show_about = true;
                         ui.close();
                     }
+                });
                 });
             });
             ui.separator();
             ui.horizontal(|ui| {
                 for action in [GameAction::Play, GameAction::Install, GameAction::Update,
-                    GameAction::Remove, GameAction::Properties] {
+                    GameAction::Remove] {
                     let enabled = menu_game.as_ref().is_some_and(|game| self.can_action(action, game));
-                    if theme::toolbar_button(ui, action.label(russian), self.icons.small(action.icon()), enabled).clicked() {
+                    if theme::toolbar_button(ui, action.label(russian), action.icon(), enabled).clicked() {
                         menu_action = Some(action);
                     }
                 }
-                if theme::toolbar_button(ui, text("Настройки", "Settings"), self.icons.small(theme::Icon::Settings), true).clicked() {
+                if theme::toolbar_button(ui, text("Настройки", "Settings"), theme::Icon::Settings, true).clicked() {
                     self.show_settings = true;
                 }
             });
@@ -1511,19 +1530,6 @@ impl eframe::App for App {
                 });
                 self.show_settings = open;
             }
-            if self.show_properties {
-                let mut open = true;
-                egui::Window::new(text("Свойства игры", "Game properties")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
-                    if let Some(game) = self.selected_game() {
-                        ui.heading(&game.name);
-                        ui.label(format!("Steam AppID: {}", game.id));
-                        if let Some(name) = &game.developer { ui.label(format!("{}: {name}", text("Разработчик", "Developer"))); }
-                        if let Some(name) = &game.publisher { ui.label(format!("{}: {name}", text("Издатель", "Publisher"))); }
-                        if let Some(path) = &game.install_dir { ui.label(path.display().to_string()); }
-                    }
-                });
-                self.show_properties = open;
-            }
             if self.show_about {
                 let mut open = true;
                 egui::Window::new(text("О программе", "About")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
@@ -1559,14 +1565,11 @@ impl eframe::App for App {
             ui.columns(2, |columns| {
                 let left = &mut columns[0];
                 let owned_times = self.account.games();
-                let has_playtime = owned_times.iter().any(|game| game.playtime_minutes.is_some());
                 let has_size = self.games().iter().any(|game| game.size_on_disk.is_some());
                 left.horizontal(|ui| {
                     ui.label(text("Название", "Title"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if has_playtime {
-                            ui.add_sized([68.0, 20.0], egui::Label::new(text("Время", "Playtime")));
-                        }
+                        ui.add_sized([68.0, 20.0], egui::Label::new(text("Время", "Playtime")));
                         if has_size {
                             ui.add_sized([68.0, 20.0], egui::Label::new(text("Размер", "Size")));
                         }
@@ -1584,6 +1587,7 @@ impl eframe::App for App {
                     let games = self.games();
                     let installed = &self.installed;
                     let table_width = left.available_width();
+                    let title_width = (table_width - 48.0 - 68.0 - if has_size { 68.0 } else { 0.0 } - 16.0).max(80.0);
                     ScrollArea::vertical().id_salt(self.view == View::Library).max_height((left.available_height() - 28.0).max(80.0)).show_rows(left, theme::TABLE_ROW_HEIGHT, self.visible.len(), |ui, range| {
                         for index in range {
                             let game = &games[self.visible[index]];
@@ -1591,7 +1595,16 @@ impl eframe::App for App {
                             let background = ui.painter().add(egui::Shape::Noop);
                             let row_ui = ui.horizontal(|ui| {
                                 if selected { ui.visuals_mut().override_text_color = Some(theme::WHITE); }
-                                let row = ui.selectable_label(selected, &game.name);
+                                let (name_rect, row) = ui.allocate_exact_size(
+                                    egui::vec2(title_width, 20.0), egui::Sense::click());
+                                let clip = egui::Rect::from_min_max(
+                                    egui::pos2(name_rect.left() + 4.0, name_rect.top()),
+                                    egui::pos2(name_rect.right() - 4.0, name_rect.bottom()));
+                                ui.painter().with_clip_rect(clip).text(
+                                    egui::pos2(name_rect.left() + 4.0, name_rect.center().y),
+                                    egui::Align2::LEFT_CENTER, &game.name,
+                                    egui::FontId::proportional(13.0),
+                                    if selected { theme::WHITE } else { theme::DARK });
                                 if row.clicked() { picked = Some(game.id); }
                                 row.context_menu(|ui| {
                                     if theme::button(ui, text("Открыть в браузере", "Open in browser")).clicked() {
@@ -1610,12 +1623,10 @@ impl eframe::App for App {
                                     }
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if has_playtime {
                                         let minutes = game.playtime_minutes.or_else(|| owned_times.iter()
                                             .find(|owned| owned.id == game.id).and_then(|owned| owned.playtime_minutes));
                                         let time = minutes.map_or_else(|| "—".to_owned(), |value| format!("{}:{:02}", value / 60, value % 60));
                                         ui.add_sized([68.0, 20.0], egui::Label::new(time));
-                                    }
                                     if has_size {
                                         let size = game.size_on_disk.or_else(|| installed.iter()
                                             .find(|item| item.id == game.id).and_then(|item| item.size_on_disk));
@@ -1759,7 +1770,6 @@ mod tests {
         assert!(!app.can_action(GameAction::Play, &game));
         assert!(!app.can_action(GameAction::Install, &game));
         assert!(!app.can_action(GameAction::Remove, &game));
-        assert!(app.can_action(GameAction::Properties, &game));
     }
 
     #[test]
