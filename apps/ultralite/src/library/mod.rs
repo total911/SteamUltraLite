@@ -21,12 +21,29 @@ pub struct Game {
     pub cloud_cached: bool,
     pub content: Option<model::OwnedApp>,
     pub build_id: Option<u64>,
+    pub size_on_disk: Option<u64>,
     search_name: String,
 }
 
 impl Game {
     pub fn new(id: u32, name: &str) -> Self {
-        Self { id, name: name.into(), developer: None, publisher: None, achievements: None, cards: None, install_dir: None, library_root: None, playtime_minutes: None, achievement_progress: None, cloud_cached: false, content: None, build_id: None, search_name: name.to_lowercase() }
+        Self {
+            id,
+            name: name.into(),
+            developer: None,
+            publisher: None,
+            achievements: None,
+            cards: None,
+            install_dir: None,
+            library_root: None,
+            playtime_minutes: None,
+            achievement_progress: None,
+            cloud_cached: false,
+            content: None,
+            build_id: None,
+            size_on_disk: None,
+            search_name: name.to_lowercase(),
+        }
     }
 }
 
@@ -38,18 +55,25 @@ pub fn valid_root(path: &Path) -> bool {
 pub fn configured_root(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     matches!(path.components().next(), Some(Component::Prefix(prefix))
-        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) && path.is_absolute()
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && path.is_absolute()
 }
 
 #[cfg(not(windows))]
-pub fn configured_root(path: &Path) -> bool { path.is_absolute() }
+pub fn configured_root(path: &Path) -> bool {
+    path.is_absolute()
+}
 
 pub fn default_root() -> Option<PathBuf> {
     ["STEAM_ROOT", "ProgramFiles(x86)", "ProgramFiles"]
         .into_iter()
         .filter_map(|key| {
             let path = PathBuf::from(std::env::var_os(key)?);
-            Some(if key == "STEAM_ROOT" { path } else { path.join("Steam") })
+            Some(if key == "STEAM_ROOT" {
+                path
+            } else {
+                path.join("Steam")
+            })
         })
         .find(|path| local_path(path) && path.join("steamapps").is_dir())
 }
@@ -73,7 +97,10 @@ fn local_path(path: &Path) -> bool {
     }
     let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
     // GetDriveTypeW reads the type of this NUL-terminated drive root.
-    matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE)
+    matches!(
+        unsafe { GetDriveTypeW(root.as_ptr()) },
+        DRIVE_FIXED | DRIVE_REMOVABLE
+    )
 }
 
 #[cfg(not(windows))]
@@ -83,9 +110,14 @@ fn local_path(path: &Path) -> bool {
 
 fn read_vdf(path: &Path) -> io::Result<vdf::Obj> {
     let mut text = String::new();
-    File::open(path)?.take(MAX_VDF_BYTES + 1).read_to_string(&mut text)?;
+    File::open(path)?
+        .take(MAX_VDF_BYTES + 1)
+        .read_to_string(&mut text)?;
     if text.len() as u64 > MAX_VDF_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "VDF exceeds 1 MiB"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "VDF exceeds 1 MiB",
+        ));
     }
     vdf::parse(text.trim_start_matches('\u{feff}')).map_err(io::Error::other)
 }
@@ -96,7 +128,10 @@ pub fn scan_roots(roots: &[PathBuf]) -> io::Result<Vec<Game>> {
     let mut read_any = false;
     for root in roots {
         if !local_path(root) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected an absolute local drive path"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an absolute local drive path",
+            ));
         }
         match scan_root(root, &mut games) {
             Ok(()) => read_any = true,
@@ -119,7 +154,10 @@ pub fn count_root(root: &Path) -> usize {
 
 fn scan_root(root: &Path, games: &mut HashMap<u32, Game>) -> io::Result<()> {
     if !local_path(root) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected an absolute local drive path"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an absolute local drive path",
+        ));
     }
     let root_apps = root.join("steamapps");
     scan_folder(&root_apps, games)?;
@@ -160,20 +198,29 @@ fn scan_folder(steamapps: &Path, games: &mut HashMap<u32, Game>) -> io::Result<(
             continue;
         }
         let Ok(doc) = read_vdf(&path) else { continue };
-        let Some(app) = doc.obj("AppState") else { continue };
+        let Some(app) = doc.obj("AppState") else {
+            continue;
+        };
         if app.u64("appid") != Some(u64::from(id))
             || app.u64("StateFlags").unwrap_or(0) & FULLY_INSTALLED == 0
         {
             continue;
         }
-        let Some(name) = app.str("name").map(str::trim).filter(|name| !name.is_empty()) else {
+        let Some(name) = app
+            .str("name")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
             continue;
         };
         let mut game = Game::new(id, name);
         game.build_id = app.u64("buildid").filter(|id| *id > 0);
+        game.size_on_disk = app.u64("SizeOnDisk").filter(|size| *size > 0);
         if let Some(folder) = app.str("installdir").filter(|folder| valid_folder(folder)) {
             let dir = steamapps.join("common").join(folder);
-            if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
+            if fs::symlink_metadata(&dir)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            {
                 game.install_dir = Some(dir);
             }
         }
@@ -184,9 +231,13 @@ fn scan_folder(steamapps: &Path, games: &mut HashMap<u32, Game>) -> io::Result<(
 }
 
 fn valid_folder(folder: &str) -> bool {
-    !folder.is_empty() && folder != "." && folder != ".."
+    !folder.is_empty()
+        && folder != "."
+        && folder != ".."
         && !folder.ends_with([' ', '.'])
-        && !folder.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        && !folder
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
 }
 
 pub fn sort(games: &mut [Game]) {
@@ -212,7 +263,9 @@ mod tests {
     #[ignore = "performance diagnostic; run in release mode on target hardware"]
     fn profile_search_1000_and_5000() {
         use std::time::Instant;
-        let games: Vec<_> = (0..5000).map(|id| Game::new(id + 1, &format!("Game {id:04}"))).collect();
+        let games: Vec<_> = (0..5000)
+            .map(|id| Game::new(id + 1, &format!("Game {id:04}")))
+            .collect();
         for count in [1000, 5000] {
             let mut samples = Vec::new();
             for _ in 0..100 {
@@ -240,7 +293,11 @@ mod tests {
                 vdf::Obj::default().with("path", second.path().to_string_lossy()),
             ),
         );
-        fs::write(primary.path().join("steamapps/libraryfolders.vdf"), vdf::write(&index)).unwrap();
+        fs::write(
+            primary.path().join("steamapps/libraryfolders.vdf"),
+            vdf::write(&index),
+        )
+        .unwrap();
         for (root, filename, id, name, flags) in [
             (primary.path(), 15, 15, "Звёздная игра", "4"),
             (second.path(), 15, 15, "Duplicate", "4"),
@@ -250,16 +307,28 @@ mod tests {
         ] {
             let doc = vdf::Obj::default().with_obj(
                 "AppState",
-                vdf::Obj::default().with("appid", id.to_string()).with("name", name).with("StateFlags", flags),
+                vdf::Obj::default()
+                    .with("appid", id.to_string())
+                    .with("name", name)
+                    .with("StateFlags", flags)
+                    .with("SizeOnDisk", "1048576"),
             );
-            fs::write(root.join(format!("steamapps/appmanifest_{filename}.acf")), vdf::write(&doc)).unwrap();
+            fs::write(
+                root.join(format!("steamapps/appmanifest_{filename}.acf")),
+                vdf::write(&doc),
+            )
+            .unwrap();
         }
 
         let malformed = second.path().join("steamapps/appmanifest_20.acf");
         fs::write(malformed, b"\"AppState\" {").unwrap();
 
         let games = scan_roots(&[primary.path().to_path_buf()]).unwrap();
-        assert_eq!(games.iter().map(|game| game.id).collect::<Vec<_>>(), [16, 15]);
+        assert_eq!(
+            games.iter().map(|game| game.id).collect::<Vec<_>>(),
+            [16, 15]
+        );
+        assert_eq!(games[1].size_on_disk, Some(1_048_576));
         assert_eq!(count_root(primary.path()), 1);
         assert_eq!(count_root(second.path()), 2);
         assert_eq!(matches(&games, " ЗВЁЗДНАЯ "), [1]);
@@ -269,10 +338,20 @@ mod tests {
         fs::create_dir(independent.path().join("steamapps")).unwrap();
         let doc = vdf::Obj::default().with_obj(
             "AppState",
-            vdf::Obj::default().with("appid", "30").with("name", "Other disk").with("StateFlags", "4"),
+            vdf::Obj::default()
+                .with("appid", "30")
+                .with("name", "Other disk")
+                .with("StateFlags", "4"),
         );
-        fs::write(independent.path().join("steamapps/appmanifest_30.acf"), vdf::write(&doc)).unwrap();
-        let roots = [primary.path().to_path_buf(), independent.path().to_path_buf()];
+        fs::write(
+            independent.path().join("steamapps/appmanifest_30.acf"),
+            vdf::write(&doc),
+        )
+        .unwrap();
+        let roots = [
+            primary.path().to_path_buf(),
+            independent.path().to_path_buf(),
+        ];
         let all = scan_roots(&roots).unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(matches(&all, "Other disk").len(), 1);
@@ -283,7 +362,15 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_install_folders() {
-        for folder in ["..", "../other", r"..\other", "C:other", "name.", "name ", "CON?"] {
+        for folder in [
+            "..",
+            "../other",
+            r"..\other",
+            "C:other",
+            "name.",
+            "name ",
+            "CON?",
+        ] {
             assert!(!valid_folder(folder), "{folder}");
         }
         assert!(valid_folder("Game folder"));

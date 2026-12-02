@@ -1,3 +1,4 @@
+use crate::theme;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +12,11 @@ use proto::*;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{cache, catalog, cloud, download, install, library::{self, Game}, operations, store, verify};
+use crate::{
+    cache, catalog, cloud, download, install,
+    library::{self, Game},
+    operations, store, verify,
+};
 
 const SERVICE: &str = "dev.SteamUltraLite";
 const DEVICE: &str = "SteamUltraLite";
@@ -20,19 +25,35 @@ const OS_TYPE_WIN11: u32 = 20;
 const DEADLINE: Duration = Duration::from_secs(30);
 
 enum Mode {
-    Qr { remember: bool },
+    Qr {
+        remember: bool,
+    },
     Saved(u64),
-    Password { name: String, password: Zeroizing<String>, remember: bool },
+    Password {
+        name: String,
+        password: Zeroizing<String>,
+        remember: bool,
+    },
 }
 
 impl Mode {
     fn remembers(&self) -> bool {
-        matches!(self, Self::Saved(_) | Self::Qr { remember: true } | Self::Password { remember: true, .. })
+        matches!(
+            self,
+            Self::Saved(_) | Self::Qr { remember: true } | Self::Password { remember: true, .. }
+        )
     }
 }
 
 #[derive(Clone, Copy)]
-enum Failure { Connect, Confirm, Logon, Library, Credentials, Disconnected }
+enum Failure {
+    Connect,
+    Confirm,
+    Logon,
+    Library,
+    Credentials,
+    Disconnected,
+}
 
 type SessionResult<T = ()> = Result<T, Failure>;
 
@@ -53,9 +74,26 @@ enum Event {
 }
 
 enum Command {
-    Install { app: model::OwnedApp, library: PathBuf, update_dir: Option<PathBuf>, russian: bool, progress: Arc<depot::Progress> },
-    Verify { app: model::OwnedApp, library: PathBuf, dir: PathBuf },
-    Cloud { app_id: u32, install_dir: PathBuf, config: model::CloudConfig, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String> },
+    Install {
+        app: model::OwnedApp,
+        library: PathBuf,
+        update_dir: Option<PathBuf>,
+        russian: bool,
+        progress: Arc<depot::Progress>,
+    },
+    Verify {
+        app: model::OwnedApp,
+        library: PathBuf,
+        dir: PathBuf,
+    },
+    Cloud {
+        app_id: u32,
+        install_dir: PathBuf,
+        config: model::CloudConfig,
+        mode: cloud::Mode,
+        keep_local: Vec<String>,
+        keep_cloud: Vec<String>,
+    },
     Stats(u32),
 }
 
@@ -112,7 +150,41 @@ pub struct Account {
 
 impl Default for Account {
     fn default() -> Self {
-        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, cached_at: None, cache_loaded: false, cache_error: false, retry_at: None, retry_attempt: 0, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, install_is_update: false, pending_op: None, verify_id: None, verify_report_id: None, verify_report: None, cloud_id: None, cloud_report: None, stats_id: None, stats_requested: HashSet::new() }
+        Self {
+            games: Vec::new(),
+            state: State::SignedOut,
+            remember: false,
+            login_name: String::new(),
+            login_password: String::new(),
+            guard_code: String::new(),
+            guard_error: false,
+            code_sender: None,
+            saved_accounts: saved_accounts(),
+            active_id: None,
+            active_name: None,
+            cached_at: None,
+            cache_loaded: false,
+            cache_error: false,
+            retry_at: None,
+            retry_attempt: 0,
+            next: None,
+            worker: None,
+            commands: None,
+            progress: None,
+            install_id: None,
+            install_result: None,
+            installed_id: None,
+            install_russian: false,
+            install_is_update: false,
+            pending_op: None,
+            verify_id: None,
+            verify_report_id: None,
+            verify_report: None,
+            cloud_id: None,
+            cloud_report: None,
+            stats_id: None,
+            stats_requested: HashSet::new(),
+        }
     }
 }
 
@@ -130,7 +202,11 @@ impl Account {
             }
             self.active_id = Some(*id);
             self.pending_op = operations::load(*id);
-            self.active_name = self.saved_accounts.iter().find(|(saved, _)| saved == id).map(|(_, name)| name.clone());
+            self.active_name = self
+                .saved_accounts
+                .iter()
+                .find(|(saved, _)| saved == id)
+                .map(|(_, name)| name.clone());
             if let Some((games, synced_at)) = cache::load(*id) {
                 self.games = games;
                 self.cached_at = Some(synced_at);
@@ -152,7 +228,9 @@ impl Account {
                 .enable_all()
                 .build()
                 .map_err(|_| Failure::Connect)
-                .and_then(|runtime| runtime.block_on(run(mode, codes, cancelled, &updates, &repaint)));
+                .and_then(|runtime| {
+                    runtime.block_on(run(mode, codes, cancelled, &updates, &repaint))
+                });
             emit(&updates, &repaint, Event::Finished(status));
         });
 
@@ -173,22 +251,87 @@ impl Account {
         self.state = State::Closing;
     }
 
+    pub fn saved_sign_ins(&self) -> &[(u64, String)] {
+        &self.saved_accounts
+    }
+
+    pub fn select_saved(&mut self, id: u64, ctx: &egui::Context) {
+        if !self.saved_accounts.iter().any(|(saved, _)| *saved == id)
+            || self.installing()
+            || self.cloud_running()
+        {
+            return;
+        }
+        let mode = Mode::Saved(id);
+        if self.is_signed_in() {
+            self.next = Some(mode);
+            self.stop(false);
+        } else if self.is_waiting_for_sign_in() {
+            self.start(mode, ctx);
+        }
+    }
+
+    pub fn add_account_qr(&mut self, ctx: &egui::Context) {
+        if self.installing() || self.cloud_running() {
+            return;
+        }
+        let mode = Mode::Qr { remember: true };
+        if self.is_signed_in() {
+            self.next = Some(mode);
+            self.stop(false);
+        } else if self.is_waiting_for_sign_in() {
+            self.start(mode, ctx);
+        }
+    }
+
+    pub fn other_sign_in(&mut self) {
+        if self.is_signed_in() && !self.installing() && !self.cloud_running() {
+            self.stop(false);
+        }
+    }
+
+    pub fn sign_out(&mut self) {
+        if self.is_signed_in() {
+            self.stop(true);
+        }
+    }
+
+    pub fn is_waiting_for_sign_in(&self) -> bool {
+        matches!(
+            self.state,
+            State::SignedOut | State::Failed(_) | State::Offline | State::Reauth
+        )
+    }
+
     pub fn is_signed_in(&self) -> bool {
         matches!(self.state, State::SignedIn)
     }
 
-    pub fn has_library(&self) -> bool { self.is_signed_in() || !self.games.is_empty() }
+    pub fn has_library(&self) -> bool {
+        self.is_signed_in() || !self.games.is_empty()
+    }
 
-    pub fn active_id(&self) -> Option<u64> { self.active_id }
+    pub fn active_id(&self) -> Option<u64> {
+        self.active_id
+    }
 
     pub fn games(&self) -> &[Game] {
         &self.games
     }
 
     pub fn stats(&mut self, id: u32) {
-        if !self.is_signed_in() || self.stats_id.is_some() || self.stats_requested.contains(&id)
-            || !self.games.iter().any(|game| game.id == id) { return; }
-        if self.commands.as_ref().is_some_and(|commands| commands.send(Command::Stats(id)).is_ok()) {
+        if !self.is_signed_in()
+            || self.stats_id.is_some()
+            || self.stats_requested.contains(&id)
+            || !self.games.iter().any(|game| game.id == id)
+        {
+            return;
+        }
+        if self
+            .commands
+            .as_ref()
+            .is_some_and(|commands| commands.send(Command::Stats(id)).is_ok())
+        {
             self.stats_id = Some(id);
             self.stats_requested.insert(id);
         }
@@ -199,24 +342,47 @@ impl Account {
     }
 
     pub fn update(&mut self, game: &Game, russian: bool) {
-        let (Some(library), Some(dir)) = (&game.library_root, &game.install_dir) else { return };
+        let (Some(library), Some(dir)) = (&game.library_root, &game.install_dir) else {
+            return;
+        };
         self.start_download(game, library.clone(), Some(dir.clone()), russian);
     }
 
-    fn start_download(&mut self, game: &Game, library: PathBuf, update_dir: Option<PathBuf>, russian: bool) {
-        let Some(app) = game.content.clone() else { return };
+    fn start_download(
+        &mut self,
+        game: &Game,
+        library: PathBuf,
+        update_dir: Option<PathBuf>,
+        russian: bool,
+    ) {
+        let Some(app) = game.content.clone() else {
+            return;
+        };
         let Some(owner) = self.active_id else { return };
-        let Some(commands) = &self.commands else { return };
-        if self.progress.is_some() || self.verify_id.is_some() { return; }
-        if self.pending_op.as_ref().is_some_and(|pending|
-            pending.app_id != game.id || pending.library != library || pending.update_dir != update_dir) {
+        let Some(commands) = &self.commands else {
+            return;
+        };
+        if self.progress.is_some() || self.verify_id.is_some() {
+            return;
+        }
+        if self.pending_op.as_ref().is_some_and(|pending| {
+            pending.app_id != game.id
+                || pending.library != library
+                || pending.update_dir != update_dir
+        }) {
             self.install_result = Some("Finish or forget the previous download first".into());
             return;
         }
         let folder = if let Some(dir) = &update_dir {
-            dir.file_name().and_then(|name| name.to_str()).map(str::to_owned)
-        } else { download::install_folder_name(&app).ok() };
-        let Some(item) = folder.and_then(|folder| operations::Pending::new(owner, game.id, library.clone(), update_dir.clone(), folder)) else {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+        } else {
+            download::install_folder_name(&app).ok()
+        };
+        let Some(item) = folder.and_then(|folder| {
+            operations::Pending::new(owner, game.id, library.clone(), update_dir.clone(), folder)
+        }) else {
             self.install_result = Some("Invalid download folder".into());
             return;
         };
@@ -227,7 +393,16 @@ impl Account {
         let progress = Arc::new(depot::Progress::default());
         progress.concurrency.store(4, Ordering::Relaxed);
         let is_update = update_dir.is_some();
-        if commands.send(Command::Install { app, library, update_dir, russian, progress: progress.clone() }).is_ok() {
+        if commands
+            .send(Command::Install {
+                app,
+                library,
+                update_dir,
+                russian,
+                progress: progress.clone(),
+            })
+            .is_ok()
+        {
             self.install_russian = russian;
             self.install_is_update = is_update;
             self.install_id = Some(game.id);
@@ -248,40 +423,86 @@ impl Account {
     }
 
     pub fn verify(&mut self, game: &Game) {
-        let (Some(app), Some(library), Some(dir), Some(commands)) =
-            (&game.content, &game.library_root, &game.install_dir, &self.commands) else { return };
-        if self.progress.is_some() || self.verify_id.is_some() || self.cloud_id.is_some() { return; }
-        if commands.send(Command::Verify { app: app.clone(), library: library.clone(), dir: dir.clone() }).is_ok() {
+        let (Some(app), Some(library), Some(dir), Some(commands)) = (
+            &game.content,
+            &game.library_root,
+            &game.install_dir,
+            &self.commands,
+        ) else {
+            return;
+        };
+        if self.progress.is_some() || self.verify_id.is_some() || self.cloud_id.is_some() {
+            return;
+        }
+        if commands
+            .send(Command::Verify {
+                app: app.clone(),
+                library: library.clone(),
+                dir: dir.clone(),
+            })
+            .is_ok()
+        {
             self.verify_id = Some(game.id);
             self.verify_report_id = None;
             self.verify_report = None;
         }
     }
 
-    pub fn verifying(&self) -> bool { self.verify_id.is_some() }
+    pub fn verifying(&self) -> bool {
+        self.verify_id.is_some()
+    }
 
     pub fn verify_report(&self, id: u32) -> Option<&Result<verify::Report, String>> {
-        self.verify_report.as_ref().filter(|_| self.verify_report_id == Some(id) && self.verify_id.is_none())
+        self.verify_report
+            .as_ref()
+            .filter(|_| self.verify_report_id == Some(id) && self.verify_id.is_none())
     }
 
     pub fn cloud(&mut self, game: &Game, mode: cloud::Mode) -> bool {
         self.cloud_resolve(game, mode, Vec::new(), Vec::new())
     }
 
-    pub fn cloud_resolve(&mut self, game: &Game, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String>) -> bool {
+    pub fn cloud_resolve(
+        &mut self,
+        game: &Game,
+        mode: cloud::Mode,
+        keep_local: Vec<String>,
+        keep_cloud: Vec<String>,
+    ) -> bool {
         if !matches!(crate::steam_process::running(), Ok(false)) {
             self.cloud_report = Some(model::CloudReport {
                 app_id: game.id,
-                errors: vec![(String::new(), "Close official Steam before using UltraLite Cloud".into())],
+                errors: vec![(
+                    String::new(),
+                    "Close official Steam before using UltraLite Cloud".into(),
+                )],
                 ..Default::default()
             });
             return false;
         }
-        let Some(config) = game.content.as_ref().and_then(|app| app.cloud.clone()) else { return false };
-        let Some(install_dir) = game.install_dir.clone() else { return false };
-        let Some(commands) = &self.commands else { return false };
-        if self.cloud_id.is_some() || self.verify_id.is_some() || self.progress.is_some() { return false; }
-        if commands.send(Command::Cloud { app_id: game.id, install_dir, config, mode, keep_local, keep_cloud }).is_ok() {
+        let Some(config) = game.content.as_ref().and_then(|app| app.cloud.clone()) else {
+            return false;
+        };
+        let Some(install_dir) = game.install_dir.clone() else {
+            return false;
+        };
+        let Some(commands) = &self.commands else {
+            return false;
+        };
+        if self.cloud_id.is_some() || self.verify_id.is_some() || self.progress.is_some() {
+            return false;
+        }
+        if commands
+            .send(Command::Cloud {
+                app_id: game.id,
+                install_dir,
+                config,
+                mode,
+                keep_local,
+                keep_cloud,
+            })
+            .is_ok()
+        {
             self.cloud_id = Some(game.id);
             self.cloud_report = None;
             true
@@ -318,7 +539,9 @@ impl Account {
     }
 
     pub fn cloud_report(&self, id: u32) -> Option<&model::CloudReport> {
-        self.cloud_report.as_ref().filter(|report| report.app_id == id)
+        self.cloud_report
+            .as_ref()
+            .filter(|report| report.app_id == id)
     }
 
     pub fn install_ui(&mut self, ui: &mut egui::Ui, russian: bool) {
@@ -327,15 +550,45 @@ impl Account {
             let id = self.install_id.unwrap_or(0);
             let done = progress.downloaded.load(Ordering::Relaxed);
             let total = progress.download_total.load(Ordering::Relaxed);
-            ui.label(if russian { format!("Загрузка {id}: {done}/{total} байт") } else { format!("Download {id}: {done}/{total} bytes") });
+            ui.label(if russian {
+                format!("Загрузка {id}: {done}/{total} байт")
+            } else {
+                format!("Download {id}: {done}/{total} bytes")
+            });
             if total > 0 {
-                ui.add(egui::ProgressBar::new((done as f32 / total as f32).clamp(0.0, 1.0)));
+                ui.add(egui::ProgressBar::new(
+                    (done as f32 / total as f32).clamp(0.0, 1.0),
+                ));
             }
             let paused = progress.paused.load(Ordering::Relaxed);
-            if ui.button(if paused { if russian { "Продолжить" } else { "Resume" } } else if russian { "Пауза" } else { "Pause" }).clicked() {
+            if theme::button(
+                ui,
+                if paused {
+                    if russian {
+                        "Продолжить"
+                    } else {
+                        "Resume"
+                    }
+                } else if russian {
+                    "Пауза"
+                } else {
+                    "Pause"
+                },
+            )
+            .clicked()
+            {
                 progress.paused.store(!paused, Ordering::Relaxed);
             }
-            if ui.button(if russian { "Отменить загрузку" } else { "Cancel download" }).clicked() {
+            if theme::button(
+                ui,
+                if russian {
+                    "Отменить загрузку"
+                } else {
+                    "Cancel download"
+                },
+            )
+            .clicked()
+            {
                 progress.cancel.store(true, Ordering::Relaxed);
             }
         }
@@ -343,15 +596,38 @@ impl Account {
             ui.label(message);
         }
         if let Some(item) = self.pending_op.clone() {
-            ui.label(if russian { format!("Незавершённая загрузка: {}", item.app_id) }
-                else { format!("Unfinished download: {}", item.app_id) });
-            let can_resume = self.is_signed_in() && self.progress.is_none()
+            ui.label(if russian {
+                format!("Незавершённая загрузка: {}", item.app_id)
+            } else {
+                format!("Unfinished download: {}", item.app_id)
+            });
+            let can_resume = self.is_signed_in()
+                && self.progress.is_none()
                 && self.games.iter().any(|game| game.id == item.app_id)
                 && library::valid_root(&item.library);
-            if ui.add_enabled(can_resume, egui::Button::new(if russian { "Продолжить загрузку" } else { "Resume download" })).clicked() {
-                if let Some(game) = self.games.iter().find(|game| game.id == item.app_id).cloned() {
-                    let current = game.content.as_ref().and_then(|app| download::install_folder_name(app).ok());
-                    if item.update_dir.is_some() || current.as_deref() == Some(item.folder.as_str()) {
+            if theme::enabled_button(
+                ui,
+                can_resume,
+                if russian {
+                    "Продолжить загрузку"
+                } else {
+                    "Resume download"
+                },
+            )
+            .clicked()
+            {
+                if let Some(game) = self
+                    .games
+                    .iter()
+                    .find(|game| game.id == item.app_id)
+                    .cloned()
+                {
+                    let current = game
+                        .content
+                        .as_ref()
+                        .and_then(|app| download::install_folder_name(app).ok());
+                    if item.update_dir.is_some() || current.as_deref() == Some(item.folder.as_str())
+                    {
                         self.start_download(&game, item.library, item.update_dir, russian);
                     } else {
                         self.install_result = Some("Game folder changed; resume refused".into());
@@ -359,9 +635,21 @@ impl Account {
                 }
             }
             if self.progress.is_none()
-                && ui.button(if russian { "Забыть загрузку" } else { "Forget download" }).clicked() {
-                if operations::clear(item.steam_id).is_ok() { self.pending_op = None; }
-                else { self.install_result = Some("Could not clear download state".into()); }
+                && theme::button(
+                    ui,
+                    if russian {
+                        "Забыть загрузку"
+                    } else {
+                        "Forget download"
+                    },
+                )
+                .clicked()
+            {
+                if operations::clear(item.steam_id).is_ok() {
+                    self.pending_op = None;
+                } else {
+                    self.install_result = Some("Could not clear download state".into());
+                }
             }
         }
     }
@@ -373,7 +661,8 @@ impl Account {
         }
         let Some((updates, _)) = &self.worker else {
             if let (Some(at), Some(id)) = (self.retry_at, self.active_id)
-                && Instant::now() >= at {
+                && Instant::now() >= at
+            {
                 self.start(Mode::Saved(id), ctx);
                 self.state = State::Reconnecting;
             }
@@ -419,8 +708,11 @@ impl Account {
                             self.cached_at = Some(synced_at);
                         }
                         let error = result.err().unwrap_or(Failure::Disconnected);
-                        if matches!(error, Failure::Connect | Failure::Disconnected | Failure::Library)
-                            && self.saved_accounts.iter().any(|(saved, _)| *saved == id) {
+                        if matches!(
+                            error,
+                            Failure::Connect | Failure::Disconnected | Failure::Library
+                        ) && self.saved_accounts.iter().any(|(saved, _)| *saved == id)
+                        {
                             self.retry_attempt = self.retry_attempt.saturating_add(1);
                             let delay = retry_delay(self.retry_attempt);
                             self.retry_at = Some(Instant::now() + delay);
@@ -439,14 +731,24 @@ impl Account {
                     return changed;
                 }
                 _ if matches!(self.state, State::Closing) => {}
-                Event::Qr(image) => self.state = State::Qr(ctx.load_texture("Steam Guard", image, egui::TextureOptions::NEAREST)),
+                Event::Qr(image) => {
+                    self.state = State::Qr(ctx.load_texture(
+                        "Steam Guard",
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    ))
+                }
                 Event::Authorizing => self.state = State::Authorizing,
                 Event::Guard(guard) => self.state = State::Guard(guard),
                 Event::GuardRejected => self.guard_error = true,
                 Event::CacheFailed => self.cache_error = true,
                 Event::Loading => self.state = State::Loading,
                 Event::Installed(id, result) => {
-                    let clear_pending = result.is_ok() || result.as_ref().err().is_some_and(|error| error == "cancelled");
+                    let clear_pending = result.is_ok()
+                        || result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| error == "cancelled");
                     self.progress = None;
                     self.install_id = None;
                     self.install_result = Some(match result {
@@ -454,17 +756,35 @@ impl Account {
                             self.installed_id = Some(id);
                             if self.install_is_update {
                                 if report.downloaded_bytes == 0 && report.files == report.skipped {
-                                    if self.install_russian { "Файлы актуальны" } else { "Files are current" }.into()
-                                } else if self.install_russian { "Проверка и обновление завершены".into() }
-                                else { "Verification and update complete".into() }
-                            } else if self.install_russian { "Установка завершена".into() }
-                            else { "Installation complete".into() }
+                                    if self.install_russian {
+                                        "Файлы актуальны"
+                                    } else {
+                                        "Files are current"
+                                    }
+                                    .into()
+                                } else if self.install_russian {
+                                    "Проверка и обновление завершены".into()
+                                } else {
+                                    "Verification and update complete".into()
+                                }
+                            } else if self.install_russian {
+                                "Установка завершена".into()
+                            } else {
+                                "Installation complete".into()
+                            }
                         }
-                        Err(error) => if self.install_russian { format!("Установка не завершена: {error}") }
-                            else { format!("Install incomplete: {error}") },
+                        Err(error) => {
+                            if self.install_russian {
+                                format!("Установка не завершена: {error}")
+                            } else {
+                                format!("Install incomplete: {error}")
+                            }
+                        }
                     });
                     if clear_pending && let Some(owner) = self.active_id {
-                        if operations::clear(owner).is_ok() { self.pending_op = None; }
+                        if operations::clear(owner).is_ok() {
+                            self.pending_op = None;
+                        }
                     }
                 }
                 Event::Verified(id, result) => {
@@ -491,7 +811,9 @@ impl Account {
                     changed = true;
                 }
                 Event::Preview(games, steam_id, name) => {
-                    if self.games.is_empty() { self.games = games; }
+                    if self.games.is_empty() {
+                        self.games = games;
+                    }
                     self.active_id = Some(steam_id);
                     self.active_name = Some(name);
                     changed = true;
@@ -500,7 +822,9 @@ impl Account {
                     self.stats_id = None;
                     if let Some(game) = self.games.iter_mut().find(|game| game.id == id) {
                         game.achievement_progress = progress;
-                        if progress.is_some_and(|(_, total)| total > 0) { game.achievements = Some(true); }
+                        if progress.is_some_and(|(_, total)| total > 0) {
+                            game.achievements = Some(true);
+                        }
                     }
                 }
             }
@@ -519,9 +843,6 @@ impl Account {
     pub fn ui(&mut self, ui: &mut egui::Ui, russian: bool) {
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
         let mut next = None;
-        let mut sign_out = false;
-        let mut disconnect = false;
-        let mut remove_saved = None;
         match &self.state {
             State::SignedOut | State::Failed(_) | State::Offline | State::Reauth => {
                 if matches!(self.state, State::Offline | State::Reauth) {
@@ -532,32 +853,50 @@ impl Account {
                     });
                 }
                 if let Some(synced_at) = self.cached_at {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
                         .map_or(synced_at, |time| time.as_secs());
                     let minutes = now.saturating_sub(synced_at) / 60;
-                    ui.label(if russian { format!("Кэш библиотеки обновлён {minutes} мин назад") }
-                        else { format!("Library cache updated {minutes} min ago") });
+                    ui.label(if russian {
+                        format!("Кэш библиотеки обновлён {minutes} мин назад")
+                    } else {
+                        format!("Library cache updated {minutes} min ago")
+                    });
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(text("Войти по QR", "Sign in with QR")).clicked() {
-                        next = Some(Mode::Qr { remember: self.remember });
-                    }
-                    for (id, name) in &self.saved_accounts {
-                        ui.horizontal(|ui| {
-                            if ui.button(name).clicked() { next = Some(Mode::Saved(*id)); }
-                            if ui.button(text("Удалить сохранённый вход", "Remove saved sign-in")).clicked() {
-                                remove_saved = Some(*id);
-                            }
+                    if theme::button(ui, text("Войти по QR", "Sign in with QR")).clicked() {
+                        next = Some(Mode::Qr {
+                            remember: self.remember,
                         });
                     }
-                    ui.checkbox(&mut self.remember, text("Запомнить вход", "Remember sign-in"));
+                    ui.checkbox(
+                        &mut self.remember,
+                        text("Запомнить вход", "Remember sign-in"),
+                    );
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.login_name).hint_text(text("Логин Steam", "Steam login")).desired_width(160.0));
-                    ui.add(egui::TextEdit::singleline(&mut self.login_password).password(true).hint_text(text("Пароль", "Password")).desired_width(160.0));
-                    let valid = !self.login_name.trim().is_empty() && !self.login_password.is_empty()
-                        && self.login_name.len() <= 128 && self.login_password.len() <= 1024;
-                    if ui.add_enabled(valid, egui::Button::new(text("Войти по паролю", "Sign in with password"))).clicked() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.login_name)
+                            .hint_text(text("Логин Steam", "Steam login"))
+                            .desired_width(160.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.login_password)
+                            .password(true)
+                            .hint_text(text("Пароль", "Password"))
+                            .desired_width(160.0),
+                    );
+                    let valid = !self.login_name.trim().is_empty()
+                        && !self.login_password.is_empty()
+                        && self.login_name.len() <= 128
+                        && self.login_password.len() <= 1024;
+                    if theme::enabled_button(
+                        ui,
+                        valid,
+                        text("Войти по паролю", "Sign in with password"),
+                    )
+                    .clicked()
+                    {
                         next = Some(Mode::Password {
                             name: self.login_name.trim().to_owned(),
                             password: Zeroizing::new(std::mem::take(&mut self.login_password)),
@@ -567,16 +906,33 @@ impl Account {
                 });
                 if let State::Failed(error) = self.state {
                     ui.label(match error {
-                        Failure::Connect => text("Не удалось подключиться к Steam", "Could not connect to Steam"),
-                        Failure::Confirm => text("Steam Guard не подтвердил вход", "Steam Guard did not confirm sign-in"),
+                        Failure::Connect => text(
+                            "Не удалось подключиться к Steam",
+                            "Could not connect to Steam",
+                        ),
+                        Failure::Confirm => text(
+                            "Steam Guard не подтвердил вход",
+                            "Steam Guard did not confirm sign-in",
+                        ),
                         Failure::Logon => text("Steam отклонил вход", "Steam rejected the sign-in"),
-                        Failure::Library => text("Не удалось получить библиотеку Steam", "Could not load your Steam library"),
-                        Failure::Credentials => text("Сохранённый вход недоступен", "The saved sign-in is unavailable"),
-                        Failure::Disconnected => text("Соединение со Steam потеряно", "Connection to Steam was lost"),
+                        Failure::Library => text(
+                            "Не удалось получить библиотеку Steam",
+                            "Could not load your Steam library",
+                        ),
+                        Failure::Credentials => text(
+                            "Сохранённый вход недоступен",
+                            "The saved sign-in is unavailable",
+                        ),
+                        Failure::Disconnected => text(
+                            "Соединение со Steam потеряно",
+                            "Connection to Steam was lost",
+                        ),
                     });
                 }
                 if let Some(id) = self.active_id {
-                    if ui.button(text("Очистить кэш аккаунта", "Clear account cache")).clicked() {
+                    if theme::button(ui, text("Очистить кэш аккаунта", "Clear account cache"))
+                        .clicked()
+                    {
                         self.clear_cache(id);
                     }
                 }
@@ -587,35 +943,69 @@ impl Account {
                     ui.label(if loading {
                         text("Получение библиотеки Steam…", "Loading your Steam library…")
                     } else {
-                        if matches!(self.state, State::Reconnecting) { text("Переподключение к Steam…", "Reconnecting to Steam…") }
-                        else if matches!(self.state, State::Authorizing) { text("Авторизация Steam…", "Signing in to Steam…") }
-                        else { text("Подключение к Steam…", "Connecting to Steam…") }
+                        if matches!(self.state, State::Reconnecting) {
+                            text("Переподключение к Steam…", "Reconnecting to Steam…")
+                        } else if matches!(self.state, State::Authorizing) {
+                            text("Авторизация Steam…", "Signing in to Steam…")
+                        } else {
+                            text("Подключение к Steam…", "Connecting to Steam…")
+                        }
                     });
-                    if ui.button(text("Отмена", "Cancel")).clicked() {
+                    if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                         self.stop(false);
                     }
                 });
             }
             State::Qr(texture) => {
-                ui.label(text("Отсканируй код в Steam Guard на телефоне", "Scan this code with Steam Guard on your phone"));
+                ui.label(text(
+                    "Отсканируй код в Steam Guard на телефоне",
+                    "Scan this code with Steam Guard on your phone",
+                ));
                 ui.add(egui::Image::new((texture.id(), egui::vec2(192.0, 192.0))));
-                if ui.button(text("Отмена", "Cancel")).clicked() {
+                if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                     self.stop(false);
                 }
             }
             State::Guard(guard) => {
                 match guard {
-                    auth::Guard::DeviceCode => { ui.label(text("Введи код Steam Guard или подтверди вход в приложении", "Enter a Steam Guard code or approve in the app")); }
-                    auth::Guard::EmailCode { hint } => { ui.label(format!("{} {hint}", text("Код отправлен на почту:", "Email code sent to:"))); }
-                    auth::Guard::DeviceConfirmation => { ui.label(text("Подтверди вход в Steam Mobile", "Approve sign-in in Steam Mobile")); }
-                    auth::Guard::EmailConfirmation => { ui.label(text("Подтверди вход по ссылке из письма", "Approve sign-in from the email link")); }
+                    auth::Guard::DeviceCode => {
+                        ui.label(text(
+                            "Введи код Steam Guard или подтверди вход в приложении",
+                            "Enter a Steam Guard code or approve in the app",
+                        ));
+                    }
+                    auth::Guard::EmailCode { hint } => {
+                        ui.label(format!(
+                            "{} {hint}",
+                            text("Код отправлен на почту:", "Email code sent to:")
+                        ));
+                    }
+                    auth::Guard::DeviceConfirmation => {
+                        ui.label(text(
+                            "Подтверди вход в Steam Mobile",
+                            "Approve sign-in in Steam Mobile",
+                        ));
+                    }
+                    auth::Guard::EmailConfirmation => {
+                        ui.label(text(
+                            "Подтверди вход по ссылке из письма",
+                            "Approve sign-in from the email link",
+                        ));
+                    }
                     auth::Guard::None => {}
                 }
                 if guard.needs_code() {
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.guard_code).hint_text(text("Код Steam Guard", "Steam Guard code")).desired_width(160.0));
-                        let valid = !self.guard_code.trim().is_empty() && self.guard_code.len() <= 32;
-                        if ui.add_enabled(valid, egui::Button::new(text("Отправить код", "Submit code"))).clicked() {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.guard_code)
+                                .hint_text(text("Код Steam Guard", "Steam Guard code"))
+                                .desired_width(160.0),
+                        );
+                        let valid =
+                            !self.guard_code.trim().is_empty() && self.guard_code.len() <= 32;
+                        if theme::enabled_button(ui, valid, text("Отправить код", "Submit code"))
+                            .clicked()
+                        {
                             if let Some(sender) = &self.code_sender {
                                 let _ = sender.send(std::mem::take(&mut self.guard_code));
                                 self.guard_error = false;
@@ -623,52 +1013,26 @@ impl Account {
                         }
                     });
                 }
-                if self.guard_error { ui.label(text("Код не принят Steam", "Steam rejected the code")); }
-                if ui.button(text("Отмена", "Cancel")).clicked() { self.stop(false); }
+                if self.guard_error {
+                    ui.label(text("Код не принят Steam", "Steam rejected the code"));
+                }
+                if theme::button(ui, text("Отмена", "Cancel")).clicked() {
+                    self.stop(false);
+                }
             }
             State::SignedIn => {
                 if let Some(name) = &self.active_name {
                     ui.label(name);
                 }
                 if let Some(id) = self.active_id
-                    && ui.button(text("Очистить кэш аккаунта", "Clear account cache")).clicked() {
+                    && theme::button(ui, text("Очистить кэш аккаунта", "Clear account cache"))
+                        .clicked()
+                {
                     self.clear_cache(id);
                 }
-                let idle = !self.installing() && !self.cloud_running();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(idle, egui::Button::new(text("Добавить аккаунт", "Add account"))).clicked() {
-                        next = Some(Mode::Qr { remember: true });
-                    }
-                    if ui.add_enabled(idle, egui::Button::new(text("Другой вход", "Other sign-in"))).clicked() {
-                        disconnect = true;
-                    }
-                    for (id, name) in self.saved_accounts.iter().filter(|(id, _)| Some(*id) != self.active_id) {
-                        if ui.add_enabled(idle, egui::Button::new(name)).clicked() {
-                            next = Some(Mode::Saved(*id));
-                        }
-                    }
-                });
-                if ui.button(text("Выйти из аккаунта", "Sign out")).clicked() {
-                    sign_out = true;
-                }
             }
-            State::Closing => { ui.label(text("Закрытие сессии…", "Closing session…")); }
-        }
-        if sign_out { self.stop(true); }
-        if disconnect { self.stop(false); }
-        if let Some(id) = remove_saved {
-            if forget(id).is_ok() {
-                self.saved_accounts = saved_accounts();
-                if self.active_id == Some(id) && !self.is_signed_in() {
-                    self.games.clear();
-                    self.active_id = None;
-                    self.active_name = None;
-                    self.cached_at = None;
-                    self.retry_at = None;
-                    self.state = State::SignedOut;
-                }
-            } else {
-                self.state = State::Failed(Failure::Credentials);
+            State::Closing => {
+                ui.label(text("Закрытие сессии…", "Closing session…"));
             }
         }
         if let Some(mode) = next {
@@ -679,7 +1043,12 @@ impl Account {
                 self.start(mode, ui.ctx());
             }
         }
-        if self.cache_error { ui.label(text("Не удалось сохранить или очистить кэш библиотеки", "Could not save or clear library cache")); }
+        if self.cache_error {
+            ui.label(text(
+                "Не удалось сохранить или очистить кэш библиотеки",
+                "Could not save or clear library cache",
+            ));
+        }
     }
 }
 
@@ -695,7 +1064,10 @@ async fn run(
     updates: &Sender<Event>,
     ctx: &egui::Context,
 ) -> SessionResult {
-    let save_new = matches!(&mode, Mode::Qr { remember: true } | Mode::Password { remember: true, .. });
+    let save_new = matches!(
+        &mode,
+        Mode::Qr { remember: true } | Mode::Password { remember: true, .. }
+    );
     let (conn, mut events, account, heartbeat, cell_id) = tokio::select! {
         result = authorize(mode, &mut codes, updates, ctx) => result?,
         _ = &mut cancel => return Ok(()),
@@ -705,7 +1077,10 @@ async fn run(
         let mut ticker = tokio::time::interval(heartbeat);
         loop {
             ticker.tick().await;
-            if maintain.send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat::default()).is_err() {
+            if maintain
+                .send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat::default())
+                .is_err()
+            {
                 break;
             }
         }
@@ -725,7 +1100,11 @@ async fn run(
     }
     let owned: HashSet<u32> = games.iter().map(|game| game.id).collect();
     let (commands, mut requests) = mpsc::unbounded_channel();
-    emit(updates, ctx, Event::Library(games, commands, account.steam_id, account.name.clone()));
+    emit(
+        updates,
+        ctx,
+        Event::Library(games, commands, account.steam_id, account.name.clone()),
+    );
     let outcome = loop {
         tokio::select! {
             forget = &mut cancel => break forget.unwrap_or(false),
@@ -828,7 +1207,11 @@ async fn run(
     };
     heartbeat_task.abort();
     let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff::default());
-    let _ = tokio::time::timeout(Duration::from_secs(2), wait_event(&mut events, emsg::CLIENT_LOGGED_OFF)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_event(&mut events, emsg::CLIENT_LOGGED_OFF),
+    )
+    .await;
     if outcome {
         forget(account.steam_id)?;
     }
@@ -862,7 +1245,9 @@ fn credential_name(id: u64) -> String {
 
 fn legacy_account() -> SessionResult<Option<SavedAccount>> {
     match legacy_credential()?.get_password() {
-        Ok(value) => serde_json::from_str::<SavedAccount>(&value).map(Some).map_err(|_| Failure::Credentials),
+        Ok(value) => serde_json::from_str::<SavedAccount>(&value)
+            .map(Some)
+            .map_err(|_| Failure::Credentials),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(_) => Err(Failure::Credentials),
     }
@@ -873,17 +1258,24 @@ fn index_path() -> PathBuf {
 }
 
 fn parse_ids(bytes: &[u8]) -> Vec<u64> {
-    if bytes.len() > 4096 { return Vec::new(); }
-    let Ok(ids) = serde_json::from_slice::<Vec<u64>>(bytes) else { return Vec::new() };
+    if bytes.len() > 4096 {
+        return Vec::new();
+    }
+    let Ok(ids) = serde_json::from_slice::<Vec<u64>>(bytes) else {
+        return Vec::new();
+    };
     let mut unique = Vec::new();
     for id in ids.into_iter().filter(|id| *id != 0) {
-        if !unique.contains(&id) { unique.push(id); }
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
     }
     unique
 }
 
 fn saved_ids() -> Vec<u64> {
-    let mut ids = std::fs::read(index_path()).map_or_else(|_| Vec::new(), |bytes| parse_ids(&bytes));
+    let mut ids =
+        std::fs::read(index_path()).map_or_else(|_| Vec::new(), |bytes| parse_ids(&bytes));
     if let Ok(Some(account)) = legacy_account()
         && account.valid()
         && !ids.contains(&account.steam_id)
@@ -894,10 +1286,16 @@ fn saved_ids() -> Vec<u64> {
 }
 
 fn saved_accounts() -> Vec<(u64, String)> {
-    saved_ids().into_iter().map(|id| {
-        let name = load(id).ok().map(|account| account.name).unwrap_or_else(|| format!("SteamID {id}"));
-        (id, name)
-    }).collect()
+    saved_ids()
+        .into_iter()
+        .map(|id| {
+            let name = load(id)
+                .ok()
+                .map(|account| account.name)
+                .unwrap_or_else(|| format!("SteamID {id}"));
+            (id, name)
+        })
+        .collect()
 }
 
 fn retry_delay(attempt: u32) -> Duration {
@@ -916,7 +1314,9 @@ fn load(id: u64) -> SessionResult<SavedAccount> {
         Ok(value) => value,
         Err(keyring::Error::NoEntry) => {
             let legacy = legacy_account()?.ok_or(Failure::Credentials)?;
-            if legacy.steam_id == id && legacy.valid() { return Ok(legacy); }
+            if legacy.steam_id == id && legacy.valid() {
+                return Ok(legacy);
+            }
             return Err(Failure::Credentials);
         }
         Err(_) => return Err(Failure::Credentials),
@@ -926,15 +1326,21 @@ fn load(id: u64) -> SessionResult<SavedAccount> {
 
 fn parse_account(id: u64, value: &str) -> SessionResult<SavedAccount> {
     let account: SavedAccount = serde_json::from_str(value).map_err(|_| Failure::Credentials)?;
-    if account.steam_id != id || !account.valid() { return Err(Failure::Credentials); }
+    if account.steam_id != id || !account.valid() {
+        return Err(Failure::Credentials);
+    }
     Ok(account)
 }
 
 fn save(account: &SavedAccount) -> SessionResult {
     let value = serde_json::to_string(account).map_err(|_| Failure::Credentials)?;
-    credential(account.steam_id)?.set_password(&value).map_err(|_| Failure::Credentials)?;
+    credential(account.steam_id)?
+        .set_password(&value)
+        .map_err(|_| Failure::Credentials)?;
     let mut ids = saved_ids();
-    if !ids.contains(&account.steam_id) { ids.push(account.steam_id); }
+    if !ids.contains(&account.steam_id) {
+        ids.push(account.steam_id);
+    }
     write_ids(&ids)
 }
 
@@ -945,7 +1351,9 @@ fn forget(id: u64) -> SessionResult {
         Err(_) => Err(Failure::Credentials),
     }?;
     if legacy_matches {
-        legacy_credential()?.delete_credential().map_err(|_| Failure::Credentials)?;
+        legacy_credential()?
+            .delete_credential()
+            .map_err(|_| Failure::Credentials)?;
     }
     let mut ids = saved_ids();
     ids.retain(|saved| *saved != id);
@@ -957,40 +1365,68 @@ async fn authorize(
     codes: &mut mpsc::UnboundedReceiver<String>,
     updates: &Sender<Event>,
     ctx: &egui::Context,
-) -> SessionResult<(Connection, net::connection::Events, SavedAccount, Duration, u32)> {
+) -> SessionResult<(
+    Connection,
+    net::connection::Events,
+    SavedAccount,
+    Duration,
+    u32,
+)> {
     let remember = mode.remembers();
     let (conn, mut events) = connect().await?;
-    conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })
-        .map_err(|_| Failure::Connect)?;
+    conn.send(
+        emsg::CLIENT_HELLO,
+        &CMsgClientHello {
+            protocol_version: Some(PROTOCOL_VERSION),
+        },
+    )
+    .map_err(|_| Failure::Connect)?;
     emit(updates, ctx, Event::Authorizing);
     let account = match mode {
         Mode::Saved(id) => load(id)?,
-        Mode::Qr { .. } => tokio::time::timeout(Duration::from_secs(180), qr_login(&conn, updates, ctx))
-            .await.map_err(|_| Failure::Confirm)??,
+        Mode::Qr { .. } => {
+            tokio::time::timeout(Duration::from_secs(180), qr_login(&conn, updates, ctx))
+                .await
+                .map_err(|_| Failure::Confirm)??
+        }
         Mode::Password { name, password, .. } => tokio::time::timeout(
-            Duration::from_secs(180), password_login(&conn, name, password, codes, updates, ctx),
-        ).await.map_err(|_| Failure::Confirm)??,
+            Duration::from_secs(180),
+            password_login(&conn, name, password, codes, updates, ctx),
+        )
+        .await
+        .map_err(|_| Failure::Confirm)??,
     };
     if !account.valid() {
         return Err(Failure::Logon);
     }
     conn.set_session(account.steam_id, 0);
-    conn.send(emsg::CLIENT_LOGON, &CMsgClientLogon {
-        protocol_version: Some(PROTOCOL_VERSION),
-        client_os_type: Some(OS_TYPE_WIN11),
-        client_language: Some("english".into()),
-        should_remember_password: Some(remember),
-        account_name: Some(account.name.clone()),
-        access_token: Some(account.refresh_token.clone()),
-        machine_name: Some(DEVICE.into()),
-        chat_mode: Some(2),
-        obfuscated_private_ip: Some(CMsgIpAddress {
-            ip: Some(c_msg_ip_address::Ip::V4((u32::from_str_radix(&auth::random_hex(4), 16).unwrap_or(1) ^ 0xBAAD_F00D).max(1))),
-        }),
-        ..Default::default()
-    }).map_err(|_| Failure::Logon)?;
-    let reply = tokio::time::timeout(DEADLINE, wait_event(&mut events, emsg::CLIENT_LOGON_RESPONSE))
-        .await.map_err(|_| Failure::Logon)??;
+    conn.send(
+        emsg::CLIENT_LOGON,
+        &CMsgClientLogon {
+            protocol_version: Some(PROTOCOL_VERSION),
+            client_os_type: Some(OS_TYPE_WIN11),
+            client_language: Some("english".into()),
+            should_remember_password: Some(remember),
+            account_name: Some(account.name.clone()),
+            access_token: Some(account.refresh_token.clone()),
+            machine_name: Some(DEVICE.into()),
+            chat_mode: Some(2),
+            obfuscated_private_ip: Some(CMsgIpAddress {
+                ip: Some(c_msg_ip_address::Ip::V4(
+                    (u32::from_str_radix(&auth::random_hex(4), 16).unwrap_or(1) ^ 0xBAAD_F00D)
+                        .max(1),
+                )),
+            }),
+            ..Default::default()
+        },
+    )
+    .map_err(|_| Failure::Logon)?;
+    let reply = tokio::time::timeout(
+        DEADLINE,
+        wait_event(&mut events, emsg::CLIENT_LOGON_RESPONSE),
+    )
+    .await
+    .map_err(|_| Failure::Logon)??;
     let response: CMsgClientLogonResponse = reply.body().map_err(|_| Failure::Logon)?;
     if response.eresult() != eresult::OK {
         return Err(Failure::Logon);
@@ -1002,9 +1438,13 @@ async fn authorize(
 }
 
 async fn connect() -> SessionResult<(Connection, net::connection::Events)> {
-    let servers = net::directory::websocket_servers().await.map_err(|_| Failure::Connect)?;
+    let servers = net::directory::websocket_servers()
+        .await
+        .map_err(|_| Failure::Connect)?;
     for endpoint in servers.iter().filter(|item| item.ends_with(":443")).take(6) {
-        if let Ok(Ok(session)) = tokio::time::timeout(Duration::from_secs(8), Connection::connect_steam(endpoint)).await {
+        if let Ok(Ok(session)) =
+            tokio::time::timeout(Duration::from_secs(8), Connection::connect_steam(endpoint)).await
+        {
             return Ok(session);
         }
     }
@@ -1019,11 +1459,25 @@ async fn password_login(
     updates: &Sender<Event>,
     ctx: &egui::Context,
 ) -> SessionResult<SavedAccount> {
-    let result = auth::begin(conn, &name, &password, None, &auth::Device { name: DEVICE.into() }).await;
+    let result = auth::begin(
+        conn,
+        &name,
+        &password,
+        None,
+        &auth::Device {
+            name: DEVICE.into(),
+        },
+    )
+    .await;
     drop(password);
     let mut pending = result.map_err(|_| Failure::Logon)?;
-    let guard = pending.code_guard().cloned().unwrap_or_else(|| pending.preferred());
-    if guard != auth::Guard::None { emit(updates, ctx, Event::Guard(guard.clone())); }
+    let guard = pending
+        .code_guard()
+        .cloned()
+        .unwrap_or_else(|| pending.preferred());
+    if guard != auth::Guard::None {
+        emit(updates, ctx, Event::Guard(guard.clone()));
+    }
     loop {
         tokio::select! {
             code = codes.recv(), if guard.needs_code() => {
@@ -1041,8 +1495,19 @@ async fn password_login(
     }
 }
 
-async fn qr_login(conn: &Connection, updates: &Sender<Event>, ctx: &egui::Context) -> SessionResult<SavedAccount> {
-    let mut pending = auth::begin_qr(conn, &auth::Device { name: DEVICE.into() }).await.map_err(|_| Failure::Confirm)?;
+async fn qr_login(
+    conn: &Connection,
+    updates: &Sender<Event>,
+    ctx: &egui::Context,
+) -> SessionResult<SavedAccount> {
+    let mut pending = auth::begin_qr(
+        conn,
+        &auth::Device {
+            name: DEVICE.into(),
+        },
+    )
+    .await
+    .map_err(|_| Failure::Confirm)?;
     let mut shown = String::new();
     loop {
         let url = pending.challenge_url.as_deref().ok_or(Failure::Confirm)?;
@@ -1053,15 +1518,25 @@ async fn qr_login(conn: &Connection, updates: &Sender<Event>, ctx: &egui::Contex
         }
         tokio::time::sleep(pending.interval).await;
         if let Some(tokens) = pending.poll(conn).await.map_err(|_| Failure::Confirm)? {
-            return Ok(SavedAccount { name: tokens.account_name, steam_id: tokens.steam_id, refresh_token: tokens.refresh_token });
+            return Ok(SavedAccount {
+                name: tokens.account_name,
+                steam_id: tokens.steam_id,
+                refresh_token: tokens.refresh_token,
+            });
         }
     }
 }
 
 fn qr_image(url: &str) -> Option<ColorImage> {
     let path = url.strip_prefix("https://s.team/q/")?;
-    if path.is_empty() || path.len() > 100
-        || path.split('/').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    if path.is_empty()
+        || path.len() > 100
+        || path.split('/').any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
     {
         return None;
     }
@@ -1089,53 +1564,89 @@ async fn wait_event(events: &mut net::connection::Events, emsg: u32) -> SessionR
     Err(Failure::Disconnected)
 }
 
-async fn load_library(conn: &Connection, events: &mut net::connection::Events,
-    steam_id: u64, account_name: &str, updates: &Sender<Event>, ctx: &egui::Context) -> SessionResult<Vec<Game>> {
+async fn load_library(
+    conn: &Connection,
+    events: &mut net::connection::Events,
+    steam_id: u64,
+    account_name: &str,
+    updates: &Sender<Event>,
+    ctx: &egui::Context,
+) -> SessionResult<Vec<Game>> {
     let reply = wait_event(events, emsg::CLIENT_LICENSE_LIST).await?;
     let list: CMsgClientLicenseList = reply.body().map_err(|_| Failure::Library)?;
     if list.eresult() != eresult::OK {
         return Err(Failure::Library);
     }
-    let packages: Vec<_> = list.licenses.iter().map(|license| (license.package_id(), license.access_token())).collect();
+    let packages: Vec<_> = list
+        .licenses
+        .iter()
+        .map(|license| (license.package_id(), license.access_token()))
+        .collect();
     let request = CPlayerGetOwnedGamesRequest {
         steamid: Some(conn.steam_id()),
         include_appinfo: Some(true),
         include_played_free_games: Some(true),
         ..Default::default()
     };
-    let owned = tokio::time::timeout(Duration::from_secs(6),
-        conn.call::<_, CPlayerGetOwnedGamesResponse>("Player.GetOwnedGames#1", &request)).await.ok().and_then(Result::ok);
+    let owned = tokio::time::timeout(
+        Duration::from_secs(6),
+        conn.call::<_, CPlayerGetOwnedGamesResponse>("Player.GetOwnedGames#1", &request),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
     if let Some(owned) = &owned {
         let mut seen = HashSet::new();
         let mut preview = Vec::new();
         for item in &owned.games {
             let id = item.appid();
-            if id <= 0 || !seen.insert(id) { continue; }
-            let title = item.name.as_deref().filter(|name| !name.is_empty() && name.len() <= 1024)
-                .map(str::to_owned).unwrap_or_else(|| format!("AppID {id}"));
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            let title = item
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty() && name.len() <= 1024)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("AppID {id}"));
             preview.push(Game::new(id as u32, &title));
         }
         if !preview.is_empty() {
             crate::library::sort(&mut preview);
-            emit(updates, ctx, Event::Preview(preview, steam_id, account_name.to_owned()));
+            emit(
+                updates,
+                ctx,
+                Event::Preview(preview, steam_id, account_name.to_owned()),
+            );
         }
     }
-    let mut games = catalog::resolve(conn, &packages).await.map_err(|_| Failure::Library)?;
+    let mut games = catalog::resolve(conn, &packages)
+        .await
+        .map_err(|_| Failure::Library)?;
     if let Some(owned) = owned {
-        let times: std::collections::HashMap<_, _> = owned.games.iter()
-            .map(|item| (item.appid() as u32, item.playtime_forever().max(0) as u64)).collect();
+        let times: std::collections::HashMap<_, _> = owned
+            .games
+            .iter()
+            .map(|item| (item.appid() as u32, item.playtime_forever().max(0) as u64))
+            .collect();
         for game in &mut games {
             game.playtime_minutes = times.get(&game.id).copied();
         }
     }
     if let Some((cached, _)) = cache::load(steam_id) {
-        let old: std::collections::HashMap<_, _> = cached.into_iter()
-            .map(|game| (game.id, (game.achievement_progress, game.playtime_minutes))).collect();
+        let old: std::collections::HashMap<_, _> = cached
+            .into_iter()
+            .map(|game| (game.id, (game.achievement_progress, game.playtime_minutes)))
+            .collect();
         for game in &mut games {
             if let Some((progress, minutes)) = old.get(&game.id) {
                 game.achievement_progress = *progress;
-                if game.playtime_minutes.is_none() { game.playtime_minutes = *minutes; }
-                if progress.is_some_and(|(_, total)| total > 0) { game.achievements = Some(true); }
+                if game.playtime_minutes.is_none() {
+                    game.playtime_minutes = *minutes;
+                }
+                if progress.is_some_and(|(_, total)| total > 0) {
+                    game.achievements = Some(true);
+                }
             }
         }
     }
@@ -1150,12 +1661,32 @@ mod tests {
     #[ignore = "contacts Valve without signing in"]
     async fn steam_provides_a_valid_qr_challenge() {
         let result = connect().await;
-        let (conn, _events) = result.ok().expect("could not connect to a trusted Steam CM");
-        conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })
-            .ok().expect("could not start Steam CM session");
-        let result = auth::begin_qr(&conn, &auth::Device { name: DEVICE.into() }).await;
+        let (conn, _events) = result
+            .ok()
+            .expect("could not connect to a trusted Steam CM");
+        conn.send(
+            emsg::CLIENT_HELLO,
+            &CMsgClientHello {
+                protocol_version: Some(PROTOCOL_VERSION),
+            },
+        )
+        .ok()
+        .expect("could not start Steam CM session");
+        let result = auth::begin_qr(
+            &conn,
+            &auth::Device {
+                name: DEVICE.into(),
+            },
+        )
+        .await;
         let pending = result.ok().expect("Valve did not return a QR challenge");
-        assert!(pending.challenge_url.as_deref().and_then(qr_image).is_some());
+        assert!(
+            pending
+                .challenge_url
+                .as_deref()
+                .and_then(qr_image)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1168,20 +1699,48 @@ mod tests {
 
     #[test]
     fn saved_accounts_are_scoped_by_steam_id() {
-        assert_eq!(parse_ids(br#"[76561197960287930,76561197960287931,76561197960287930,0]"#), [76561197960287930, 76561197960287931]);
+        assert_eq!(
+            parse_ids(br#"[76561197960287930,76561197960287931,76561197960287930,0]"#),
+            [76561197960287930, 76561197960287931]
+        );
         assert!(parse_ids(&vec![b'0'; 4097]).is_empty());
-        assert_ne!(credential_name(76561197960287930), credential_name(76561197960287931));
-        let account = SavedAccount { name: "example".into(), steam_id: 76561197960287930, refresh_token: "private-token".into() };
+        assert_ne!(
+            credential_name(76561197960287930),
+            credential_name(76561197960287931)
+        );
+        let account = SavedAccount {
+            name: "example".into(),
+            steam_id: 76561197960287930,
+            refresh_token: "private-token".into(),
+        };
         let encoded = serde_json::to_string(&account).unwrap();
         assert!(parse_account(76561197960287931, &encoded).is_err());
         assert!(parse_account(76561197960287930, &encoded).is_ok());
-        assert!(!serde_json::to_string(&parse_ids(br#"[76561197960287930]"#)).unwrap().contains("private-token"));
+        assert!(
+            !serde_json::to_string(&parse_ids(br#"[76561197960287930]"#))
+                .unwrap()
+                .contains("private-token")
+        );
     }
 
     #[test]
     fn remember_password_controls_only_refresh_token_storage() {
-        assert!(!Mode::Password { name: "example".into(), password: Zeroizing::new("secret".into()), remember: false }.remembers());
-        assert!(Mode::Password { name: "example".into(), password: Zeroizing::new("secret".into()), remember: true }.remembers());
+        assert!(
+            !Mode::Password {
+                name: "example".into(),
+                password: Zeroizing::new("secret".into()),
+                remember: false
+            }
+            .remembers()
+        );
+        assert!(
+            Mode::Password {
+                name: "example".into(),
+                password: Zeroizing::new("secret".into()),
+                remember: true
+            }
+            .remembers()
+        );
     }
 
     #[test]
@@ -1202,9 +1761,23 @@ mod tests {
         let (events, receiver) = channel();
         let (commands, _requests) = mpsc::unbounded_channel();
         account.worker = Some((receiver, None));
-        events.send(Event::Library(vec![Game::new(20, "Second account")], commands, 76561197960265730, "second_login".into())).unwrap();
+        events
+            .send(Event::Library(
+                vec![Game::new(20, "Second account")],
+                commands,
+                76561197960265730,
+                "second_login".into(),
+            ))
+            .unwrap();
         assert!(account.poll(&ctx));
-        assert_eq!(account.games().iter().map(|game| game.id).collect::<Vec<_>>(), [20]);
+        assert_eq!(
+            account
+                .games()
+                .iter()
+                .map(|game| game.id)
+                .collect::<Vec<_>>(),
+            [20]
+        );
         assert_eq!(account.active_id, Some(76561197960265730));
         assert_eq!(account.active_name.as_deref(), Some("second_login"));
     }
@@ -1216,15 +1789,30 @@ mod tests {
         account.state = State::Loading;
         let (events, receiver) = channel();
         account.worker = Some((receiver, None));
-        events.send(Event::Preview(vec![Game::new(7, "Early title")], 7, "test".into())).unwrap();
+        events
+            .send(Event::Preview(
+                vec![Game::new(7, "Early title")],
+                7,
+                "test".into(),
+            ))
+            .unwrap();
         assert!(account.poll(&ctx));
         assert_eq!(account.games()[0].name, "Early title");
         assert!(account.has_library());
 
         account.games[0].developer = Some("Cached studio".into());
-        events.send(Event::Preview(vec![Game::new(7, "Placeholder")], 7, "test".into())).unwrap();
+        events
+            .send(Event::Preview(
+                vec![Game::new(7, "Placeholder")],
+                7,
+                "test".into(),
+            ))
+            .unwrap();
         assert!(account.poll(&ctx));
-        assert_eq!(account.games()[0].developer.as_deref(), Some("Cached studio"));
+        assert_eq!(
+            account.games()[0].developer.as_deref(),
+            Some("Cached studio")
+        );
     }
 
     #[test]
@@ -1237,7 +1825,14 @@ mod tests {
         let (events, receiver) = channel();
         let (commands, _requests) = mpsc::unbounded_channel();
         account.worker = Some((receiver, None));
-        events.send(Event::Library(vec![Game::new(10, "stale")], commands, 1, "stale".into())).unwrap();
+        events
+            .send(Event::Library(
+                vec![Game::new(10, "stale")],
+                commands,
+                1,
+                "stale".into(),
+            ))
+            .unwrap();
         events.send(Event::Finished(Ok(()))).unwrap();
         assert!(account.poll(&ctx));
         assert!(account.games.is_empty());
