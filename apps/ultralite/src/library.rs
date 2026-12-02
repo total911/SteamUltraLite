@@ -209,6 +209,24 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "performance diagnostic; run in release mode on target hardware"]
+    fn profile_search_1000_and_5000() {
+        use std::time::Instant;
+        let games: Vec<_> = (0..5000).map(|id| Game::new(id + 1, &format!("Game {id:04}"))).collect();
+        for count in [1000, 5000] {
+            let mut samples = Vec::new();
+            for _ in 0..100 {
+                let start = Instant::now();
+                std::hint::black_box(matches(&games[..count], "Game 4999"));
+                samples.push(start.elapsed());
+            }
+            samples.sort_unstable();
+            println!("search {count}: p95={} us", samples[94].as_micros());
+            assert!(samples[94].as_millis() <= 50);
+        }
+    }
+
+    #[test]
     fn scans_multiple_libraries_and_finds_names_and_app_ids() {
         let primary = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();

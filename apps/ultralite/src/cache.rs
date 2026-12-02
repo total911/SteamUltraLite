@@ -68,13 +68,18 @@ fn read(path: &Path, steam_id: u64) -> Option<(Vec<Game>, u64)> {
 }
 
 pub fn save(steam_id: u64, games: &[Game]) -> io::Result<()> {
+    let synced_at = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs();
+    save_at(&path(steam_id), steam_id, games, synced_at)
+}
+
+fn save_at(target: &Path, steam_id: u64, games: &[Game], synced_at: u64) -> io::Result<()> {
     if steam_id == 0 || games.len() > MAX_GAMES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid library cache"));
     }
     let snapshot = Snapshot {
         version: VERSION,
         steam_id,
-        synced_at: SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_secs(),
+        synced_at,
         games: games.iter().map(|game| Entry {
             id: game.id,
             name: game.name.clone(),
@@ -84,14 +89,28 @@ pub fn save(steam_id: u64, games: &[Game]) -> io::Result<()> {
             achievement_progress: game.achievement_progress,
             achievements: game.achievements,
             cards: game.cards,
-            cloud: game.content.as_ref().and_then(|content| content.cloud.as_ref()).is_some(),
+            cloud: game.cloud_cached || game.content.as_ref().and_then(|content| content.cloud.as_ref()).is_some(),
         }).collect(),
     };
     let bytes = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Library cache exceeds 16 MiB"));
     }
-    store::write_private(&path(steam_id), &bytes)
+    store::write_private(target, &bytes)
+}
+
+pub fn update_progress(steam_id: u64, app_id: u32, progress: Option<(u32, u32)>) -> io::Result<()> {
+    update_progress_at(&path(steam_id), steam_id, app_id, progress)
+}
+
+fn update_progress_at(target: &Path, steam_id: u64, app_id: u32, progress: Option<(u32, u32)>) -> io::Result<()> {
+    let (mut games, synced_at) = read(target, steam_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Library cache unavailable"))?;
+    let game = games.iter_mut().find(|game| game.id == app_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "App missing from library cache"))?;
+    game.achievement_progress = progress;
+    if progress.is_some_and(|(_, total)| total > 0) { game.achievements = Some(true); }
+    save_at(target, steam_id, &games, synced_at)
 }
 
 pub fn clear(steam_id: u64) -> io::Result<()> {
@@ -128,6 +147,11 @@ mod tests {
         assert!(games[0].cloud_cached);
         assert!(games[0].content.is_none());
         assert!(read(&path, 11).is_none());
+        update_progress_at(&path, 10, 42, Some((2, 3))).unwrap();
+        let (updated, updated_at) = read(&path, 10).unwrap();
+        assert_eq!(updated_at, 123);
+        assert_eq!(updated[0].achievement_progress, Some((2, 3)));
+        assert!(updated[0].cloud_cached);
         let mut wrong_version = snapshot;
         wrong_version.version += 1;
         std::fs::write(&path, serde_json::to_vec(&wrong_version).unwrap()).unwrap();

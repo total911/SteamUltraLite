@@ -44,6 +44,8 @@ enum Event {
     CacheFailed,
     Loading,
     Library(Vec<Game>, mpsc::UnboundedSender<Command>, u64, String),
+    Preview(Vec<Game>, u64, String),
+    Stats(u32, Option<(u32, u32)>),
     Installed(u32, Result<depot::Report, String>),
     Verified(u32, Result<verify::Report, String>),
     CloudReport(model::CloudReport),
@@ -54,6 +56,7 @@ enum Command {
     Install { app: model::OwnedApp, library: PathBuf, update_dir: Option<PathBuf>, russian: bool, progress: Arc<depot::Progress> },
     Verify { app: model::OwnedApp, library: PathBuf, dir: PathBuf },
     Cloud { app_id: u32, install_dir: PathBuf, config: model::CloudConfig, mode: cloud::Mode, keep_local: Vec<String>, keep_cloud: Vec<String> },
+    Stats(u32),
 }
 
 enum State {
@@ -103,17 +106,21 @@ pub struct Account {
     verify_report: Option<Result<verify::Report, String>>,
     cloud_id: Option<u32>,
     cloud_report: Option<model::CloudReport>,
+    stats_id: Option<u32>,
+    stats_requested: HashSet<u32>,
 }
 
 impl Default for Account {
     fn default() -> Self {
-        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, cached_at: None, cache_loaded: false, cache_error: false, retry_at: None, retry_attempt: 0, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, install_is_update: false, pending_op: None, verify_id: None, verify_report_id: None, verify_report: None, cloud_id: None, cloud_report: None }
+        Self { games: Vec::new(), state: State::SignedOut, remember: false, login_name: String::new(), login_password: String::new(), guard_code: String::new(), guard_error: false, code_sender: None, saved_accounts: saved_accounts(), active_id: None, active_name: None, cached_at: None, cache_loaded: false, cache_error: false, retry_at: None, retry_attempt: 0, next: None, worker: None, commands: None, progress: None, install_id: None, install_result: None, installed_id: None, install_russian: false, install_is_update: false, pending_op: None, verify_id: None, verify_report_id: None, verify_report: None, cloud_id: None, cloud_report: None, stats_id: None, stats_requested: HashSet::new() }
     }
 }
 
 impl Account {
     fn start(&mut self, mode: Mode, ctx: &egui::Context) {
         self.login_password.zeroize();
+        self.stats_id = None;
+        self.stats_requested.clear();
         self.retry_at = None;
         self.cache_error = false;
         if let Mode::Saved(id) = &mode {
@@ -176,6 +183,15 @@ impl Account {
 
     pub fn games(&self) -> &[Game] {
         &self.games
+    }
+
+    pub fn stats(&mut self, id: u32) {
+        if !self.is_signed_in() || self.stats_id.is_some() || self.stats_requested.contains(&id)
+            || !self.games.iter().any(|game| game.id == id) { return; }
+        if self.commands.as_ref().is_some_and(|commands| commands.send(Command::Stats(id)).is_ok()) {
+            self.stats_id = Some(id);
+            self.stats_requested.insert(id);
+        }
     }
 
     pub fn install(&mut self, game: &Game, library: PathBuf, russian: bool) {
@@ -381,6 +397,8 @@ impl Account {
                     self.install_id = None;
                     self.cloud_id = None;
                     self.cloud_report = None;
+                    self.stats_id = None;
+                    self.stats_requested.clear();
                     self.verify_id = None;
                     self.verify_report_id = None;
                     self.verify_report = None;
@@ -471,6 +489,19 @@ impl Account {
                     self.pending_op = operations::load(steam_id);
                     self.state = State::SignedIn;
                     changed = true;
+                }
+                Event::Preview(games, steam_id, name) => {
+                    if self.games.is_empty() { self.games = games; }
+                    self.active_id = Some(steam_id);
+                    self.active_name = Some(name);
+                    changed = true;
+                }
+                Event::Stats(id, progress) => {
+                    self.stats_id = None;
+                    if let Some(game) = self.games.iter_mut().find(|game| game.id == id) {
+                        game.achievement_progress = progress;
+                        if progress.is_some_and(|(_, total)| total > 0) { game.achievements = Some(true); }
+                    }
                 }
             }
         }
@@ -681,7 +712,7 @@ async fn run(
     });
     emit(updates, ctx, Event::Loading);
     let games = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(180), load_library(&conn, &mut events)) => {
+        result = tokio::time::timeout(Duration::from_secs(180), load_library(&conn, &mut events, account.steam_id, &account.name, updates, ctx)) => {
             result.map_err(|_| Failure::Library)??
         }
         _ = &mut cancel => return Ok(()),
@@ -772,6 +803,25 @@ async fn run(
                     }
                 }
                 emit(updates, ctx, Event::CloudReport(report));
+            }
+            Command::Stats(app_id) => {
+                let progress = if owned.contains(&app_id) {
+                    let request = CPlayerGetAchievementsProgressRequest {
+                        steamid: Some(account.steam_id),
+                        language: Some("english".into()),
+                        appids: vec![app_id],
+                        ..Default::default()
+                    };
+                    tokio::time::timeout(Duration::from_secs(6),
+                        conn.call::<_, CPlayerGetAchievementsProgressResponse>("Player.GetAchievementsProgress#1", &request))
+                        .await.ok().and_then(Result::ok)
+                        .and_then(|reply| reply.achievement_progress.into_iter().find(|item| item.appid() == app_id))
+                        .map(|item| (item.unlocked(), item.total()))
+                } else { None };
+                if progress.is_some() && cache::update_progress(account.steam_id, app_id, progress).is_err() {
+                    emit(updates, ctx, Event::CacheFailed);
+                }
+                emit(updates, ctx, Event::Stats(app_id, progress));
             }
             },
         }
@@ -1039,46 +1089,53 @@ async fn wait_event(events: &mut net::connection::Events, emsg: u32) -> SessionR
     Err(Failure::Disconnected)
 }
 
-async fn load_library(conn: &Connection, events: &mut net::connection::Events) -> SessionResult<Vec<Game>> {
+async fn load_library(conn: &Connection, events: &mut net::connection::Events,
+    steam_id: u64, account_name: &str, updates: &Sender<Event>, ctx: &egui::Context) -> SessionResult<Vec<Game>> {
     let reply = wait_event(events, emsg::CLIENT_LICENSE_LIST).await?;
     let list: CMsgClientLicenseList = reply.body().map_err(|_| Failure::Library)?;
     if list.eresult() != eresult::OK {
         return Err(Failure::Library);
     }
     let packages: Vec<_> = list.licenses.iter().map(|license| (license.package_id(), license.access_token())).collect();
-    let mut games = catalog::resolve(conn, &packages).await.map_err(|_| Failure::Library)?;
     let request = CPlayerGetOwnedGamesRequest {
         steamid: Some(conn.steam_id()),
-        include_appinfo: Some(false),
+        include_appinfo: Some(true),
         include_played_free_games: Some(true),
         ..Default::default()
     };
-    if let Ok(Ok(owned)) = tokio::time::timeout(Duration::from_secs(6),
-        conn.call::<_, CPlayerGetOwnedGamesResponse>("Player.GetOwnedGames#1", &request)).await
-    {
+    let owned = tokio::time::timeout(Duration::from_secs(6),
+        conn.call::<_, CPlayerGetOwnedGamesResponse>("Player.GetOwnedGames#1", &request)).await.ok().and_then(Result::ok);
+    if let Some(owned) = &owned {
+        let mut seen = HashSet::new();
+        let mut preview = Vec::new();
+        for item in &owned.games {
+            let id = item.appid();
+            if id <= 0 || !seen.insert(id) { continue; }
+            let title = item.name.as_deref().filter(|name| !name.is_empty() && name.len() <= 1024)
+                .map(str::to_owned).unwrap_or_else(|| format!("AppID {id}"));
+            preview.push(Game::new(id as u32, &title));
+        }
+        if !preview.is_empty() {
+            crate::library::sort(&mut preview);
+            emit(updates, ctx, Event::Preview(preview, steam_id, account_name.to_owned()));
+        }
+    }
+    let mut games = catalog::resolve(conn, &packages).await.map_err(|_| Failure::Library)?;
+    if let Some(owned) = owned {
         let times: std::collections::HashMap<_, _> = owned.games.iter()
             .map(|item| (item.appid() as u32, item.playtime_forever().max(0) as u64)).collect();
         for game in &mut games {
             game.playtime_minutes = times.get(&game.id).copied();
         }
     }
-    for chunk in games.chunks_mut(100) {
-        let request = CPlayerGetAchievementsProgressRequest {
-            steamid: Some(conn.steam_id()),
-            language: Some("english".into()),
-            appids: chunk.iter().map(|game| game.id).collect(),
-            ..Default::default()
-        };
-        if let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(6),
-            conn.call::<_, CPlayerGetAchievementsProgressResponse>("Player.GetAchievementsProgress#1", &request)).await
-        {
-            let counts: std::collections::HashMap<_, _> = reply.achievement_progress.iter()
-                .map(|item| (item.appid(), (item.unlocked(), item.total()))).collect();
-            for game in chunk {
-                game.achievement_progress = counts.get(&game.id).copied();
-                if game.achievement_progress.is_some_and(|(_, total)| total > 0) {
-                    game.achievements = Some(true);
-                }
+    if let Some((cached, _)) = cache::load(steam_id) {
+        let old: std::collections::HashMap<_, _> = cached.into_iter()
+            .map(|game| (game.id, (game.achievement_progress, game.playtime_minutes))).collect();
+        for game in &mut games {
+            if let Some((progress, minutes)) = old.get(&game.id) {
+                game.achievement_progress = *progress;
+                if game.playtime_minutes.is_none() { game.playtime_minutes = *minutes; }
+                if progress.is_some_and(|(_, total)| total > 0) { game.achievements = Some(true); }
             }
         }
     }
@@ -1150,6 +1207,24 @@ mod tests {
         assert_eq!(account.games().iter().map(|game| game.id).collect::<Vec<_>>(), [20]);
         assert_eq!(account.active_id, Some(76561197960265730));
         assert_eq!(account.active_name.as_deref(), Some("second_login"));
+    }
+
+    #[test]
+    fn preview_shows_titles_early_without_downgrading_cached_metadata() {
+        let ctx = egui::Context::default();
+        let mut account = Account::default();
+        account.state = State::Loading;
+        let (events, receiver) = channel();
+        account.worker = Some((receiver, None));
+        events.send(Event::Preview(vec![Game::new(7, "Early title")], 7, "test".into())).unwrap();
+        assert!(account.poll(&ctx));
+        assert_eq!(account.games()[0].name, "Early title");
+        assert!(account.has_library());
+
+        account.games[0].developer = Some("Cached studio".into());
+        events.send(Event::Preview(vec![Game::new(7, "Placeholder")], 7, "test".into())).unwrap();
+        assert!(account.poll(&ctx));
+        assert_eq!(account.games()[0].developer.as_deref(), Some("Cached studio"));
     }
 
     #[test]

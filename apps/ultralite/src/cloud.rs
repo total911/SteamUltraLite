@@ -1212,6 +1212,20 @@ mod tests {
     }
 
     #[test]
+    fn same_cloud_name_maps_to_each_pcs_install_folder() {
+        let config = CloudConfig { quota: 1024, max_files: 4,
+            save_files: vec![model::SaveRule { root: "GameInstall".into(), path: "saves".into(), pattern: "*.sav".into(), recursive: false }] };
+        let target = |install_dir| Target { app_id: 599140, steam_id: 76561197960265729,
+            install_dir: PathBuf::from(install_dir), steam_root: None,
+            config: Some(config.clone()), cell_id: 0 };
+        let cloud_name = "%GameInstall%saves/slot.sav";
+        assert_eq!(target("C:/Games/One").local_path(cloud_name).unwrap(), PathBuf::from("C:/Games/One/saves/slot.sav"));
+        assert_eq!(target("E:/Games/One").local_path(cloud_name).unwrap(), PathBuf::from("E:/Games/One/saves/slot.sav"));
+        assert_eq!(decide(None, Some("cloud-sha"), None), Plan::Download);
+        assert_eq!(decide(Some("local-sha"), Some("cloud-sha"), None), Plan::Conflict);
+    }
+
+    #[test]
     fn matches_patterns_and_paths() {
         assert!(glob("*.sav", "slot1.SAV"));
         assert!(glob("save?.dat", "save3.dat"));

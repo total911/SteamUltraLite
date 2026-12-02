@@ -78,7 +78,8 @@ struct App {
     remove_task: Option<Receiver<Result<(), String>>>,
     art_loaded: Option<u32>,
     art_texture: Option<TextureHandle>,
-    art_task: Option<(u32, Receiver<Option<ColorImage>>)>,
+    art_task: Option<(u32, Receiver<Option<ColorImage>>, tokio::sync::watch::Sender<bool>)>,
+    show_art: bool,
     running: HashMap<u32, launch::Session>,
     running_owner: HashMap<u32, u64>,
     last_session: HashMap<u32, Duration>,
@@ -122,6 +123,7 @@ impl App {
             art_loaded: None,
             art_texture: None,
             art_task: None,
+            show_art: load_show_art(),
             running: HashMap::new(),
             running_owner: HashMap::new(),
             last_session: HashMap::new(),
@@ -239,7 +241,7 @@ impl App {
     }
 
     fn receive_art(&mut self, ctx: &egui::Context) {
-        let Some((id, receiver)) = self.art_task.take() else { return };
+        let Some((id, receiver, cancel)) = self.art_task.take() else { return };
         match receiver.try_recv() {
             Ok(image) => {
                 if self.selected == Some(id) {
@@ -247,22 +249,30 @@ impl App {
                     self.art_texture = image.map(|image| ctx.load_texture(format!("capsule-{id}"), image, egui::TextureOptions::LINEAR));
                 }
             }
-            Err(TryRecvError::Empty) => self.art_task = Some((id, receiver)),
-            Err(TryRecvError::Disconnected) => self.art_loaded = Some(id),
+            Err(TryRecvError::Empty) => self.art_task = Some((id, receiver, cancel)),
+            Err(TryRecvError::Disconnected) if self.selected == Some(id) => self.art_loaded = Some(id),
+            Err(TryRecvError::Disconnected) => {}
         }
     }
 
     fn art_ui(&mut self, ui: &mut egui::Ui, id: u32) {
+        if !self.show_art { return; }
+        if self.art_task.as_ref().is_some_and(|(pending, _, _)| *pending != id)
+            && let Some((_, _, cancel)) = self.art_task.take()
+        {
+            let _ = cancel.send(true);
+        }
         if self.art_loaded != Some(id) {
             self.art_texture = None;
             if self.art_task.is_none() {
                 let (sender, receiver) = channel();
+                let (cancel, cancelled) = tokio::sync::watch::channel(false);
                 let repaint = ui.ctx().clone();
                 std::thread::spawn(move || {
-                    let _ = sender.send(art::capsule(id));
+                    let _ = sender.send(art::capsule(id, cancelled));
                     repaint.request_repaint();
                 });
-                self.art_task = Some((id, receiver));
+                self.art_task = Some((id, receiver, cancel));
             }
         }
         if let Some(texture) = &self.art_texture {
@@ -693,6 +703,9 @@ impl App {
                 self.problem = Some(text("Не удалось открыть браузер", "Could not open the browser").into());
             }
         }
+        if !self.running.contains_key(&game.id) && !self.account.cloud_running() && self.pending_launch.is_none() {
+            self.account.stats(game.id);
+        }
     }
 }
 
@@ -729,6 +742,16 @@ impl eframe::App for App {
                 });
                 if ui.selectable_label(self.view == View::Installed, text("Установленные", "Installed")).clicked() {
                     self.set_view(View::Installed);
+                }
+            });
+            ui.collapsing(text("Настройки", "Settings"), |ui| {
+                if ui.checkbox(&mut self.show_art, text("Показывать обложки", "Show capsules")).changed() {
+                    if !self.show_art {
+                        if let Some((_, _, cancel)) = self.art_task.take() { let _ = cancel.send(true); }
+                        self.art_texture = None;
+                    }
+                    self.art_loaded = None;
+                    if let Err(error) = save_show_art(self.show_art) { self.problem = Some(error.to_string()); }
                 }
             });
             if self.view == View::Installed {
@@ -786,6 +809,17 @@ impl eframe::App for App {
 
 fn roots_file() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("SteamUltraLite").join("libraries.json"))
+}
+
+fn art_setting_path() -> PathBuf { store::config_dir().join("show-art.json") }
+
+fn load_show_art() -> bool {
+    std::fs::read(art_setting_path()).ok().filter(|bytes| bytes.len() <= 5)
+        .and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok()).unwrap_or(true)
+}
+
+fn save_show_art(enabled: bool) -> std::io::Result<()> {
+    store::write_private(&art_setting_path(), if enabled { b"true" } else { b"false" })
 }
 
 fn load_roots() -> Vec<PathBuf> {
