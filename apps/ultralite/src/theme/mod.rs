@@ -202,6 +202,15 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> egu
     response
 }
 
+pub fn search_row<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+        egui::Layout::right_to_left(egui::Align::Center),
+        contents,
+    )
+    .inner
+}
+
 pub fn toolbar_button(ui: &mut egui::Ui, label: &str, icon: Icon, enabled: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(72.0, 72.0),
@@ -372,6 +381,30 @@ fn icon_pixel(icon: Icon, x: i32, y: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_row_keeps_tabs_visible() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        for (width, height) in [(640.0, 480.0), (920.0, 620.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    search_row(ui, |ui| {
+                        ui.label("Поиск:");
+                    });
+                    let tab = tab(ui, "Установленные", true, true);
+                    assert!(tab.rect.top() < 60.0, "{width}×{height}: вкладка вне окна");
+                });
+            });
+            output.textures_delta.clear();
+        }
+    }
     #[test]
     fn theme_renders_cyrillic_at_supported_dpi_scales() {
         let ctx = egui::Context::default();

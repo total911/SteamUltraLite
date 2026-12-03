@@ -1512,7 +1512,7 @@ impl eframe::App for App {
             } else {
                 self.account.install_ui(ui, russian);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::search_row(ui, |ui| {
                 let width = (ui.available_width() - 190.0).clamp(120.0, 300.0);
                 let search = ui.add(TextEdit::singleline(&mut self.query)
                     .hint_text(text("Название или AppID", "Title or AppID")).desired_width(width));
