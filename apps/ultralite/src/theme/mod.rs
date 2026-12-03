@@ -202,7 +202,7 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> egu
     response
 }
 
-pub fn search_row<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub fn right_aligned_row<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
         egui::Layout::right_to_left(egui::Align::Center),
@@ -382,7 +382,33 @@ fn icon_pixel(icon: Icon, x: i32, y: i32) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn search_row_keeps_tabs_visible() {
+    fn right_aligned_row_keeps_dialog_compact() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1120.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            let window = egui::Window::new("Аккаунт Steam")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Получение библиотеки Steam…");
+                    ui.separator();
+                    right_aligned_row(ui, |ui| {
+                        button(ui, "Отмена");
+                    });
+                })
+                .unwrap();
+            assert!(window.response.rect.height() < 150.0);
+        });
+        output.textures_delta.clear();
+    }
+    #[test]
+    fn right_aligned_row_keeps_tabs_visible() {
         let ctx = egui::Context::default();
         apply(&ctx);
         for (width, height) in [(640.0, 480.0), (920.0, 620.0)] {
@@ -397,7 +423,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let tab = tab(ui, "Установленные", true, true);
-                        let search = search_row(ui, |ui| ui.label("Поиск:"));
+                        let search = right_aligned_row(ui, |ui| ui.label("Поиск:"));
                         assert!((tab.rect.center().y - search.rect.center().y).abs() < 5.0);
                     });
                     let list = ui.label("Список игр");

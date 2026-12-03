@@ -1021,28 +1021,21 @@ impl App {
                                             report.pending_upload
                                         ));
                                         ui.separator();
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if theme::button(ui, text("Отмена", "Cancel"))
-                                                    .clicked()
-                                                {
-                                                    self.pending_cloud_sync = None;
-                                                }
-                                                if theme::button(
-                                                    ui,
-                                                    text(
-                                                        "Подтвердить синхронизацию",
-                                                        "Confirm sync",
-                                                    ),
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.account.cloud(game, cloud::Mode::Sync);
-                                                    self.pending_cloud_sync = None;
-                                                }
-                                            },
-                                        );
+                                        theme::right_aligned_row(ui, |ui| {
+                                            if theme::button(ui, text("Отмена", "Cancel")).clicked()
+                                            {
+                                                self.pending_cloud_sync = None;
+                                            }
+                                            if theme::button(
+                                                ui,
+                                                text("Подтвердить синхронизацию", "Confirm sync"),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.account.cloud(game, cloud::Mode::Sync);
+                                                self.pending_cloud_sync = None;
+                                            }
+                                        });
                                     } else if theme::button(ui, text("Синхронизировать", "Sync"))
                                         .clicked()
                                     {
@@ -1255,7 +1248,7 @@ impl App {
                             "Game files, including saves inside its folder, will be deleted.",
                         ));
                         ui.separator();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::right_aligned_row(ui, |ui| {
                             if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                                 self.pending_remove = None;
                             }
@@ -1529,7 +1522,7 @@ impl eframe::App for App {
                     self.view == View::Installed, true).clicked() {
                     self.set_view(View::Installed);
                 }
-                theme::search_row(ui, |ui| {
+                theme::right_aligned_row(ui, |ui| {
                     let width = (ui.available_width() - 190.0).clamp(120.0, 300.0);
                     let search = ui.add(TextEdit::singleline(&mut self.query)
                         .hint_text(text("Название или AppID", "Title or AppID")).desired_width(width));
@@ -1581,7 +1574,7 @@ impl eframe::App for App {
                     .collapsible(false).resizable(false).show(ui.ctx(), |ui| {
                         ui.label(problem);
                         ui.separator();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::right_aligned_row(ui, |ui| {
                             dismiss = theme::button(ui, text("ОК", "OK")).clicked();
                         });
                     });

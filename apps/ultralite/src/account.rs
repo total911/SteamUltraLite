@@ -951,7 +951,7 @@ impl Account {
                     }
                 });
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::right_aligned_row(ui, |ui| {
                     if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                         self.stop(false);
                     }
@@ -964,7 +964,7 @@ impl Account {
                 ));
                 ui.add(egui::Image::new((texture.id(), egui::vec2(192.0, 192.0))));
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::right_aligned_row(ui, |ui| {
                     if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                         self.stop(false);
                     }
@@ -1021,7 +1021,7 @@ impl Account {
                     ui.label(text("Код не принят Steam", "Steam rejected the code"));
                 }
                 ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::right_aligned_row(ui, |ui| {
                     if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                         self.stop(false);
                     }
