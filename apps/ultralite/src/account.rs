@@ -939,18 +939,19 @@ impl Account {
             }
             State::Connecting | State::Authorizing | State::Loading | State::Reconnecting => {
                 let loading = matches!(self.state, State::Loading);
-                ui.horizontal(|ui| {
-                    ui.label(if loading {
-                        text("Получение библиотеки Steam…", "Loading your Steam library…")
+                ui.label(if loading {
+                    text("Получение библиотеки Steam…", "Loading your Steam library…")
+                } else {
+                    if matches!(self.state, State::Reconnecting) {
+                        text("Переподключение к Steam…", "Reconnecting to Steam…")
+                    } else if matches!(self.state, State::Authorizing) {
+                        text("Авторизация Steam…", "Signing in to Steam…")
                     } else {
-                        if matches!(self.state, State::Reconnecting) {
-                            text("Переподключение к Steam…", "Reconnecting to Steam…")
-                        } else if matches!(self.state, State::Authorizing) {
-                            text("Авторизация Steam…", "Signing in to Steam…")
-                        } else {
-                            text("Подключение к Steam…", "Connecting to Steam…")
-                        }
-                    });
+                        text("Подключение к Steam…", "Connecting to Steam…")
+                    }
+                });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::button(ui, text("Отмена", "Cancel")).clicked() {
                         self.stop(false);
                     }
@@ -962,9 +963,12 @@ impl Account {
                     "Scan this code with Steam Guard on your phone",
                 ));
                 ui.add(egui::Image::new((texture.id(), egui::vec2(192.0, 192.0))));
-                if theme::button(ui, text("Отмена", "Cancel")).clicked() {
-                    self.stop(false);
-                }
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::button(ui, text("Отмена", "Cancel")).clicked() {
+                        self.stop(false);
+                    }
+                });
             }
             State::Guard(guard) => {
                 match guard {
@@ -1016,9 +1020,12 @@ impl Account {
                 if self.guard_error {
                     ui.label(text("Код не принят Steam", "Steam rejected the code"));
                 }
-                if theme::button(ui, text("Отмена", "Cancel")).clicked() {
-                    self.stop(false);
-                }
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::button(ui, text("Отмена", "Cancel")).clicked() {
+                        self.stop(false);
+                    }
+                });
             }
             State::SignedIn => {
                 if let Some(name) = &self.active_name {

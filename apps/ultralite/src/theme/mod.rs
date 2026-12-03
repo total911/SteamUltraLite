@@ -171,6 +171,37 @@ pub fn enabled_menu_item(
     ui.add_enabled(enabled, egui::Button::new(text).frame(false))
 }
 
+pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(label)
+            .frame(false)
+            .min_size(egui::vec2(112.0, 25.0)),
+    );
+    let rect = response.rect;
+    let top = rect.top() + if selected { 0.0 } else { 3.0 };
+    let painter = ui.painter();
+    painter.line_segment(
+        [rect.left_bottom(), egui::pos2(rect.left(), top)],
+        Stroke::new(1.0, WHITE),
+    );
+    painter.line_segment(
+        [egui::pos2(rect.left(), top), egui::pos2(rect.right(), top)],
+        Stroke::new(1.0, WHITE),
+    );
+    painter.line_segment(
+        [egui::pos2(rect.right(), top), rect.right_bottom()],
+        Stroke::new(1.0, DARK),
+    );
+    if !selected {
+        painter.line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0, EDGE),
+        );
+    }
+    response
+}
+
 pub fn toolbar_button(ui: &mut egui::Ui, label: &str, icon: Icon, enabled: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(72.0, 72.0),

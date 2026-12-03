@@ -1012,19 +1012,29 @@ impl App {
                                             report.pending_download,
                                             report.pending_upload
                                         ));
-                                        if theme::button(
-                                            ui,
-                                            text("Подтвердить синхронизацию", "Confirm sync"),
-                                        )
-                                        .clicked()
-                                        {
-                                            self.account.cloud(game, cloud::Mode::Sync);
-                                            self.pending_cloud_sync = None;
-                                        }
-                                        if theme::button(ui, text("Отмена", "Cancel")).clicked()
-                                        {
-                                            self.pending_cloud_sync = None;
-                                        }
+                                        ui.separator();
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if theme::button(ui, text("Отмена", "Cancel"))
+                                                    .clicked()
+                                                {
+                                                    self.pending_cloud_sync = None;
+                                                }
+                                                if theme::button(
+                                                    ui,
+                                                    text(
+                                                        "Подтвердить синхронизацию",
+                                                        "Confirm sync",
+                                                    ),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.account.cloud(game, cloud::Mode::Sync);
+                                                    self.pending_cloud_sync = None;
+                                                }
+                                            },
+                                        );
                                     } else if theme::button(ui, text("Синхронизировать", "Sync"))
                                         .clicked()
                                     {
@@ -1236,26 +1246,29 @@ impl App {
                             "Удалятся файлы игры, включая сохранения внутри её папки.",
                             "Game files, including saves inside its folder, will be deleted.",
                         ));
-                        if theme::enabled_button(
-                            ui,
-                            can_remove,
-                            text("Подтвердить удаление", "Confirm removal"),
-                        )
-                        .clicked()
-                        {
-                            let (sender, receiver) = channel();
-                            let game = game.clone();
-                            let repaint = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                let _ = sender.send(install::remove(&game));
-                                repaint.request_repaint();
-                            });
-                            self.remove_task = Some(receiver);
-                            self.pending_remove = None;
-                        }
-                        if theme::button(ui, text("Отмена", "Cancel")).clicked() {
-                            self.pending_remove = None;
-                        }
+                        ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::button(ui, text("Отмена", "Cancel")).clicked() {
+                                self.pending_remove = None;
+                            }
+                            if theme::enabled_button(
+                                ui,
+                                can_remove,
+                                text("Подтвердить удаление", "Confirm removal"),
+                            )
+                            .clicked()
+                            {
+                                let (sender, receiver) = channel();
+                                let game = game.clone();
+                                let repaint = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let _ = sender.send(install::remove(&game));
+                                    repaint.request_repaint();
+                                });
+                                self.remove_task = Some(receiver);
+                                self.pending_remove = None;
+                            }
+                        });
                     });
             } else if theme::enabled_button(
                 ui,
@@ -1484,7 +1497,7 @@ impl eframe::App for App {
             ui.separator();
             if self.show_account {
                 let mut open = true;
-                egui::Window::new(text("Аккаунт Steam", "Steam account")).open(&mut open).resizable(true).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
+                egui::Window::new(text("Аккаунт Steam", "Steam account")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
                     self.account.ui(ui, russian);
                 });
                 self.show_account = open;
@@ -1499,22 +1512,23 @@ impl eframe::App for App {
             } else {
                 self.account.install_ui(ui, russian);
             }
-            ui.horizontal(|ui| {
-                ui.label(text("Поиск:", "Search:"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let width = (ui.available_width() - 190.0).clamp(120.0, 300.0);
                 let search = ui.add(TextEdit::singleline(&mut self.query)
-                    .hint_text(text("Название или AppID", "Title or AppID")).desired_width(300.0));
+                    .hint_text(text("Название или AppID", "Title or AppID")).desired_width(width));
                 if search.changed() { self.refresh_visible(); }
+                ui.label(text("Поиск:", "Search:"));
                 if ui.checkbox(&mut self.favorites_only, text("Только избранное", "Favorites only")).changed() {
                     self.refresh_visible();
                 }
             });
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.account.has_library(), |ui| {
-                    if ui.selectable_label(self.view == View::Library, text("Библиотека Steam", "Steam library")).clicked() {
-                        self.set_view(View::Library);
-                    }
-                });
-                if ui.selectable_label(self.view == View::Installed, text("Установленные", "Installed")).clicked() {
+                if theme::tab(ui, text("Библиотека Steam", "Steam library"),
+                    self.view == View::Library, self.account.has_library()).clicked() {
+                    self.set_view(View::Library);
+                }
+                if theme::tab(ui, text("Установленные", "Installed"),
+                    self.view == View::Installed, true).clicked() {
                     self.set_view(View::Installed);
                 }
             });
@@ -1553,12 +1567,17 @@ impl eframe::App for App {
             }
             if let Some(problem) = self.problem.clone() {
                 let mut open = true;
+                let mut dismiss = false;
                 egui::Window::new(text("Сообщение", "Message")).open(&mut open)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .collapsible(false).resizable(false).show(ui.ctx(), |ui| {
                         ui.label(problem);
+                        ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            dismiss = theme::button(ui, text("ОК", "OK")).clicked();
+                        });
                     });
-                if !open { self.problem = None; }
+                if !open || dismiss { self.problem = None; }
             }
             ui.separator();
             theme::sunken(ui, |ui| {
