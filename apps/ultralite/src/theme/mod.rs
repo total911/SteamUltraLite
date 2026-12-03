@@ -67,6 +67,7 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = WHITE;
     visuals.widgets.active.bg_fill = NAVY;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, WHITE);
+    visuals.widgets.open.weak_bg_fill = NAVY;
     style.visuals = visuals;
     ctx.set_style_of(egui::Theme::Light, style);
 }
@@ -85,6 +86,132 @@ pub fn enabled_button(
     let response = ui.add_enabled(enabled, egui::Button::new(text));
     bevel(ui, response.rect, !response.is_pointer_button_down_on());
     response
+}
+
+pub struct Dialog<'a> {
+    title: String,
+    window: egui::Window<'a>,
+    close_button: bool,
+}
+
+pub fn dialog<'a>(title: &str) -> Dialog<'a> {
+    let window = egui::Window::new(
+        egui::RichText::new(title.to_owned())
+            .color(NAVY)
+            .size(13.0)
+            .strong(),
+    )
+    .frame(
+        egui::Frame::new()
+            .inner_margin(6)
+            .fill(GRAY)
+            .stroke(Stroke::new(1.0, DARK)),
+    )
+    .title_frame(
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(4, 2))
+            .fill(NAVY),
+    )
+    .resizable(false)
+    .collapsible(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+    Dialog {
+        title: title.to_owned(),
+        window,
+        close_button: false,
+    }
+}
+
+impl<'a> Dialog<'a> {
+    pub fn open(mut self, open: &'a mut bool) -> Self {
+        self.window = self.window.open(open);
+        self.close_button = true;
+        self
+    }
+
+    pub fn anchor(mut self, align: egui::Align2, offset: egui::Vec2) -> Self {
+        self.window = self.window.anchor(align, offset);
+        self
+    }
+
+    pub fn collapsible(mut self, value: bool) -> Self {
+        self.window = self.window.collapsible(value);
+        self
+    }
+
+    pub fn resizable(mut self, value: bool) -> Self {
+        self.window = self.window.resizable(value);
+        self
+    }
+
+    pub fn show<R>(
+        self,
+        ctx: &egui::Context,
+        contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> Option<egui::InnerResponse<Option<R>>> {
+        let response = self.window.show(ctx, contents);
+        if let Some(window) = &response {
+            let rect = window.response.rect;
+            let painter = ctx.layer_painter(window.response.layer_id);
+            painter.text(
+                egui::pos2(rect.left() + 8.0, rect.top() + 11.0),
+                egui::Align2::LEFT_CENTER,
+                self.title,
+                egui::FontId::proportional(13.0),
+                WHITE,
+            );
+            if self.close_button {
+                let close = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - 23.0, rect.top() + 3.0),
+                    egui::vec2(18.0, 17.0),
+                );
+                painter.rect_filled(close, 0.0, GRAY);
+                painter.line_segment(
+                    [close.left_bottom(), close.left_top()],
+                    Stroke::new(1.0, WHITE),
+                );
+                painter.line_segment(
+                    [close.left_top(), close.right_top()],
+                    Stroke::new(1.0, WHITE),
+                );
+                painter.line_segment(
+                    [close.right_top(), close.right_bottom()],
+                    Stroke::new(1.0, DARK),
+                );
+                painter.line_segment(
+                    [close.right_bottom(), close.left_bottom()],
+                    Stroke::new(1.0, DARK),
+                );
+                let cross = close.shrink(5.0);
+                painter.line_segment(
+                    [cross.left_top(), cross.right_bottom()],
+                    Stroke::new(1.0, DARK),
+                );
+                painter.line_segment(
+                    [cross.right_top(), cross.left_bottom()],
+                    Stroke::new(1.0, DARK),
+                );
+            }
+        }
+        response
+    }
+}
+
+pub fn dialog_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let response = ui.add(egui::Button::new(text).min_size(egui::vec2(80.0, 23.0)));
+    bevel(ui, response.rect, !response.is_pointer_button_down_on());
+    response
+}
+
+pub fn centered_dialog_button(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - 80.0) / 2.0).max(0.0));
+        dialog_button(ui, text)
+    })
+    .inner
 }
 
 pub fn bevel(ui: &egui::Ui, rect: egui::Rect, raised: bool) {
@@ -393,17 +520,14 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ctx| {
-            let window = egui::Window::new("Аккаунт Steam")
-                .resizable(false)
+            let window = dialog("Аккаунт Steam")
                 .show(ctx, |ui| {
                     ui.label("Получение библиотеки Steam…");
-                    ui.separator();
-                    right_aligned_row(ui, |ui| {
-                        button(ui, "Отмена");
-                    });
+                    ui.add_space(12.0);
+                    centered_dialog_button(ui, "Отмена");
                 })
                 .unwrap();
-            assert!(window.response.rect.height() < 150.0);
+            assert!((80.0..150.0).contains(&window.response.rect.height()));
         });
         output.textures_delta.clear();
     }

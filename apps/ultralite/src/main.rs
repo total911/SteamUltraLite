@@ -866,7 +866,7 @@ impl App {
                     if self.show_cloud_report {
                         let ctx = ui.ctx().clone();
                         let mut open = true;
-                        egui::Window::new("Steam Cloud")
+                        theme::dialog("Steam Cloud")
                             .open(&mut open)
                             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                             .collapsible(false)
@@ -1020,9 +1020,10 @@ impl App {
                                             report.pending_download,
                                             report.pending_upload
                                         ));
-                                        ui.separator();
+                                        ui.add_space(12.0);
                                         theme::right_aligned_row(ui, |ui| {
-                                            if theme::button(ui, text("Отмена", "Cancel")).clicked()
+                                            if theme::dialog_button(ui, text("Отмена", "Cancel"))
+                                                .clicked()
                                             {
                                                 self.pending_cloud_sync = None;
                                             }
@@ -1238,7 +1239,7 @@ impl App {
                 && !self.running.contains_key(&game.id);
             if self.pending_remove == Some(game.id) {
                 let ctx = ui.ctx().clone();
-                egui::Window::new(text("Удалить игру", "Remove game"))
+                theme::dialog(text("Удалить игру", "Remove game"))
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .collapsible(false)
                     .resizable(false)
@@ -1247,9 +1248,9 @@ impl App {
                             "Удалятся файлы игры, включая сохранения внутри её папки.",
                             "Game files, including saves inside its folder, will be deleted.",
                         ));
-                        ui.separator();
+                        ui.add_space(12.0);
                         theme::right_aligned_row(ui, |ui| {
-                            if theme::button(ui, text("Отмена", "Cancel")).clicked() {
+                            if theme::dialog_button(ui, text("Отмена", "Cancel")).clicked() {
                                 self.pending_remove = None;
                             }
                             if theme::enabled_button(
@@ -1498,14 +1499,14 @@ impl eframe::App for App {
             ui.separator();
             if self.show_account {
                 let mut open = true;
-                egui::Window::new(text("Аккаунт Steam", "Steam account")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
+                theme::dialog(text("Аккаунт Steam", "Steam account")).open(&mut open).show(ui.ctx(), |ui| {
                     self.account.ui(ui, russian);
                 });
                 self.show_account = open;
             }
             if self.account.installing() {
                 let ctx = ui.ctx().clone();
-                egui::Window::new(text("Ход загрузки", "Download progress"))
+                theme::dialog(text("Ход загрузки", "Download progress"))
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .collapsible(false).resizable(false).show(&ctx, |ui| {
                         self.account.install_ui(ui, russian);
@@ -1535,7 +1536,7 @@ impl eframe::App for App {
             });
             if self.show_settings {
                 let mut open = true;
-                egui::Window::new(text("Настройки", "Settings")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
+                theme::dialog(text("Настройки", "Settings")).open(&mut open).show(ui.ctx(), |ui| {
                     let mut show_art = self.show_art;
                     if ui.checkbox(&mut show_art, text("Показывать обложки", "Show capsules")).changed() {
                         self.set_show_art(show_art);
@@ -1547,7 +1548,7 @@ impl eframe::App for App {
             }
             if self.show_about {
                 let mut open = true;
-                egui::Window::new(text("О программе", "About")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
+                theme::dialog(text("О программе", "About")).open(&mut open).show(ui.ctx(), |ui| {
                     ui.horizontal(|ui| {
                         ui.image((self.icons.large(theme::Icon::Properties).id(), egui::vec2(32.0, 32.0)));
                         ui.vertical(|ui| {
@@ -1560,7 +1561,7 @@ impl eframe::App for App {
             }
             if self.show_compat {
                 let mut open = true;
-                egui::Window::new(text("Совместимость игр", "Game compatibility")).open(&mut open).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).collapsible(false).show(ui.ctx(), |ui| {
+                theme::dialog(text("Совместимость игр", "Game compatibility")).open(&mut open).show(ui.ctx(), |ui| {
                     ui.label(text("Прямой запуск доступен только для проверенных игр и BuildID. Остальные запускаются через официальный Steam.",
                         "Direct launch is limited to verified games and BuildIDs. Others launch through official Steam."));
                 });
@@ -1569,14 +1570,12 @@ impl eframe::App for App {
             if let Some(problem) = self.problem.clone() {
                 let mut open = true;
                 let mut dismiss = false;
-                egui::Window::new(text("Сообщение", "Message")).open(&mut open)
+                theme::dialog(text("Сообщение", "Message")).open(&mut open)
                     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                     .collapsible(false).resizable(false).show(ui.ctx(), |ui| {
                         ui.label(problem);
-                        ui.separator();
-                        theme::right_aligned_row(ui, |ui| {
-                            dismiss = theme::button(ui, text("ОК", "OK")).clicked();
-                        });
+                        ui.add_space(12.0);
+                        dismiss = theme::centered_dialog_button(ui, text("ОК", "OK")).clicked();
                     });
                 if !open || dismiss { self.problem = None; }
             }

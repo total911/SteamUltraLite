@@ -950,12 +950,10 @@ impl Account {
                         text("Подключение к Steam…", "Connecting to Steam…")
                     }
                 });
-                ui.separator();
-                theme::right_aligned_row(ui, |ui| {
-                    if theme::button(ui, text("Отмена", "Cancel")).clicked() {
-                        self.stop(false);
-                    }
-                });
+                ui.add_space(12.0);
+                if theme::centered_dialog_button(ui, text("Отмена", "Cancel")).clicked() {
+                    self.stop(false);
+                }
             }
             State::Qr(texture) => {
                 ui.label(text(
@@ -963,12 +961,10 @@ impl Account {
                     "Scan this code with Steam Guard on your phone",
                 ));
                 ui.add(egui::Image::new((texture.id(), egui::vec2(192.0, 192.0))));
-                ui.separator();
-                theme::right_aligned_row(ui, |ui| {
-                    if theme::button(ui, text("Отмена", "Cancel")).clicked() {
-                        self.stop(false);
-                    }
-                });
+                ui.add_space(12.0);
+                if theme::centered_dialog_button(ui, text("Отмена", "Cancel")).clicked() {
+                    self.stop(false);
+                }
             }
             State::Guard(guard) => {
                 match guard {
@@ -1020,12 +1016,10 @@ impl Account {
                 if self.guard_error {
                     ui.label(text("Код не принят Steam", "Steam rejected the code"));
                 }
-                ui.separator();
-                theme::right_aligned_row(ui, |ui| {
-                    if theme::button(ui, text("Отмена", "Cancel")).clicked() {
-                        self.stop(false);
-                    }
-                });
+                ui.add_space(12.0);
+                if theme::centered_dialog_button(ui, text("Отмена", "Cancel")).clicked() {
+                    self.stop(false);
+                }
             }
             State::SignedIn => {
                 if let Some(name) = &self.active_name {
