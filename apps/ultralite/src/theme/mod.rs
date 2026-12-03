@@ -395,11 +395,13 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    search_row(ui, |ui| {
-                        ui.label("Поиск:");
+                    ui.horizontal(|ui| {
+                        let tab = tab(ui, "Установленные", true, true);
+                        let search = search_row(ui, |ui| ui.label("Поиск:"));
+                        assert!((tab.rect.center().y - search.rect.center().y).abs() < 5.0);
                     });
-                    let tab = tab(ui, "Установленные", true, true);
-                    assert!(tab.rect.top() < 60.0, "{width}×{height}: вкладка вне окна");
+                    let list = ui.label("Список игр");
+                    assert!(list.rect.top() < 80.0, "{width}×{height}: список вне окна");
                 });
             });
             output.textures_delta.clear();

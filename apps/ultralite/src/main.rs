@@ -746,7 +746,6 @@ impl App {
     fn details_ui(&mut self, ui: &mut egui::Ui, game: &Game) {
         let russian = self.russian;
         let text = |ru: &'static str, en: &'static str| if russian { ru } else { en };
-        let unknown = text("Нет данных", "Unknown");
         ui.horizontal_top(|ui| {
             self.art_ui(ui, game.id);
             ui.vertical(|ui| {
@@ -775,32 +774,43 @@ impl App {
                     }
                 }
                 ui.separator();
-                ui.label(format!(
-                    "{}: {}",
-                    text("Разработчик", "Developer"),
-                    game.developer.as_deref().unwrap_or(unknown)
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    text("Издатель", "Publisher"),
-                    game.publisher.as_deref().unwrap_or(unknown)
-                ));
+                if let Some(developer) = game
+                    .developer
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    ui.label(format!("{}: {developer}", text("Разработчик", "Developer")));
+                }
+                if let Some(publisher) = game
+                    .publisher
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    ui.label(format!("{}: {publisher}", text("Издатель", "Publisher")));
+                }
                 ui.label(format!("Steam AppID: {}", game.id));
-                let availability = |value: Option<bool>| match value {
-                    Some(true) => text("Есть", "Available"),
-                    Some(false) => text("Нет", "None"),
-                    None => unknown,
-                };
-                ui.label(format!(
-                    "{}: {}",
-                    text("Достижения", "Achievements"),
-                    availability(game.achievements)
-                ));
-                ui.label(format!(
-                    "{}: {}",
-                    text("Карточки Steam", "Steam Trading Cards"),
-                    availability(game.cards)
-                ));
+                if let Some(achievements) = game.achievements {
+                    ui.label(format!(
+                        "{}: {}",
+                        text("Достижения", "Achievements"),
+                        if achievements {
+                            text("Есть", "Available")
+                        } else {
+                            text("Нет", "None")
+                        }
+                    ));
+                }
+                if let Some(cards) = game.cards {
+                    ui.label(format!(
+                        "{}: {}",
+                        text("Карточки Steam", "Steam Trading Cards"),
+                        if cards {
+                            text("Есть", "Available")
+                        } else {
+                            text("Нет", "None")
+                        }
+                    ));
+                }
                 if game.cloud_cached
                     || game
                         .content
@@ -819,8 +829,6 @@ impl App {
                 } else {
                     format!("Playtime: {} h {} min", minutes / 60, minutes % 60)
                 });
-            } else {
-                ui.label(format!("{}: {}", text("Время в игре", "Playtime"), unknown));
             }
             if let Some((unlocked, total)) = game.achievement_progress {
                 ui.label(format!(
@@ -1512,16 +1520,6 @@ impl eframe::App for App {
             } else {
                 self.account.install_ui(ui, russian);
             }
-            theme::search_row(ui, |ui| {
-                let width = (ui.available_width() - 190.0).clamp(120.0, 300.0);
-                let search = ui.add(TextEdit::singleline(&mut self.query)
-                    .hint_text(text("Название или AppID", "Title or AppID")).desired_width(width));
-                if search.changed() { self.refresh_visible(); }
-                ui.label(text("Поиск:", "Search:"));
-                if ui.checkbox(&mut self.favorites_only, text("Только избранное", "Favorites only")).changed() {
-                    self.refresh_visible();
-                }
-            });
             ui.horizontal(|ui| {
                 if theme::tab(ui, text("Библиотека Steam", "Steam library"),
                     self.view == View::Library, self.account.has_library()).clicked() {
@@ -1531,6 +1529,16 @@ impl eframe::App for App {
                     self.view == View::Installed, true).clicked() {
                     self.set_view(View::Installed);
                 }
+                theme::search_row(ui, |ui| {
+                    let width = (ui.available_width() - 190.0).clamp(120.0, 300.0);
+                    let search = ui.add(TextEdit::singleline(&mut self.query)
+                        .hint_text(text("Название или AppID", "Title or AppID")).desired_width(width));
+                    if search.changed() { self.refresh_visible(); }
+                    ui.label(text("Поиск:", "Search:"));
+                    if ui.checkbox(&mut self.favorites_only, text("Только избранное", "Favorites only")).changed() {
+                        self.refresh_visible();
+                    }
+                });
             });
             if self.show_settings {
                 let mut open = true;
@@ -1754,7 +1762,7 @@ fn main() -> eframe::Result {
         TITLE,
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([920.0, 580.0])
+                .with_inner_size([1120.0, 760.0])
                 .with_min_inner_size([720.0, 420.0]),
             ..Default::default()
         },
