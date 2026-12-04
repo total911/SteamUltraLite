@@ -1,3 +1,5 @@
+> **`ultralite` branch: SteamUltraLite for Windows.** [Portable download](https://github.com/total911/SteamUltraLite/releases) · [Setup](docs/ULTRALITE_PORTABLE.md) · [Account and data security](docs/ULTRALITE_SECURITY.md). The original SteamInRust description below does not list SteamUltraLite features.
+
 <p align="center">
   <img src="docs/media/en/banner.png" alt="SteamInRust: the Steam client, rebuilt in Rust" width="100%">
 </p>
