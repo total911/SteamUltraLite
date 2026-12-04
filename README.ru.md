@@ -1,4 +1,4 @@
-> **Ветка `ultralite`: SteamUltraLite для Windows.** [Скачать portable-сборку](https://github.com/total911/SteamUltraLite/releases) · [Инструкция](docs/ULTRALITE_PORTABLE.md) · [Безопасность и данные](docs/ULTRALITE_SECURITY.md). Остальной текст ниже описывает исходный SteamInRust и не является перечнем функций SteamUltraLite.
+> **Ветка `ultralite`: SteamUltraLite для Windows.** [Скачать portable-сборку](https://github.com/total911/SteamUltraLite/releases) · [Руководство на русском](docs/ULTRALITE_GUIDE.ru.md) · [Безопасность и данные](docs/ULTRALITE_SECURITY.md). Остальной текст ниже описывает исходный SteamInRust и не является перечнем функций SteamUltraLite.
 
 <p align="center">
   <img src="docs/media/ru/banner.png" alt="SteamInRust: клиент Steam, переписанный на Rust" width="100%">
